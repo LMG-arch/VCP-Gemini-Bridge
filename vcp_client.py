@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 import json
 import re
@@ -53,12 +54,23 @@ def unwrap_tool_payload(raw: Any) -> Any:
 
 
 def format_result_text(data: Any, *, max_chars: int = MAX_RESULT_CHARS) -> str:
-    """格式化工具返回值为文本，超长时安全截断并保留尾部标识提示。"""
+    """格式化工具返回值为文本，超长时保留头尾并提示省略长度与 TCR 复查途径。"""
     text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, indent=2)
     if len(text) <= max_chars:
         return text
-    suffix = f"\n\n... [输出已截断，原始长度 {len(text)} 字符；若含 tcr- 记录号，可用 vcp_tool_call_records 查看完整详情]"
-    return text[: max(1000, max_chars - len(suffix))] + suffix
+    min_guard = 1200
+    if max_chars <= min_guard:
+        return text[:max_chars]
+    head_len = int(max_chars * 0.70)
+    tail_len = max(250, int(max_chars * 0.22))
+    omitted = max(0, len(text) - head_len - tail_len)
+    middle = (
+        f"\n\n... [中间已省略 {omitted} 字符，原始共 {len(text)} 字符；"
+        "若含 tcr- 记录号，可用 vcp_tool_call_records 查看完整详情] ...\n\n"
+    )
+    if head_len + tail_len + len(middle) > max_chars:
+        head_len = max(400, max_chars - tail_len - len(middle))
+    return f"{text[:head_len]}{middle}{text[-tail_len:]}"
 
 
 def _sanitize_file_segment(name: str) -> str:
@@ -85,13 +97,64 @@ class VcpBridgeClient:
     def __init__(self, settings: VcpSettings, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.settings = settings
         self._transport = transport
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_loop: asyncio.AbstractEventLoop | None = None
 
-    def _build_client(self, timeout_seconds: float) -> httpx.AsyncClient:
-        return httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout_seconds),
-            follow_redirects=False,
-            transport=self._transport,
-        )
+    def _get_http_client(self) -> httpx.AsyncClient:
+        """获取与当前事件循环绑定的复用 HTTP 连接池。"""
+        loop = asyncio.get_running_loop()
+        if self._http_client is None or self._http_client.is_closed or self._http_loop is not loop:
+            self._http_client = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                follow_redirects=False,
+                transport=self._transport,
+            )
+            self._http_loop = loop
+        return self._http_client
+
+    async def aclose(self) -> None:
+        """优雅释放持久 HTTP 连接池资源。"""
+        client = self._http_client
+        self._http_client = None
+        self._http_loop = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
+
+    async def _post_json(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        timeout_seconds: float,
+        service_label: str,
+        retry_on_read_error: bool = False,
+    ) -> httpx.Response:
+        """发送 JSON POST 请求；区分连不通/通信中断/超时语义，并仅对显式幂等调用做瞬断短重试。"""
+        attempts = 2 if retry_on_read_error else 1
+        for attempt in range(attempts):
+            client = self._get_http_client()
+            try:
+                return await client.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=httpx.Timeout(timeout_seconds),
+                )
+            except httpx.TimeoutException:
+                raise VcpClientError(f"{service_label}调用超时（超过 {timeout_seconds:.0f} 秒）。") from None
+            except httpx.ConnectError:
+                raise VcpClientError(f"无法连接{service_label}（服务可能未启动或端口不可达）。") from None
+            except (httpx.ReadError, httpx.RemoteProtocolError) as exc:
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(0.3)
+                    continue
+                raise VcpClientError(
+                    f"与{service_label}通信中断（{type(exc).__name__}，后端可能正在重启）。"
+                ) from None
+            except httpx.HTTPError as exc:
+                raise VcpClientError(f"请求{service_label}失败（{type(exc).__name__}）。") from None
+        raise VcpClientError(f"请求{service_label}失败。")
 
     async def call_human_tool(
         self,
@@ -99,6 +162,7 @@ class VcpBridgeClient:
         arguments: dict[str, Any] | None = None,
         *,
         timeout_seconds: float = 115.0,
+        retry_on_read_error: bool = False,
     ) -> Any:
         """通过 VCPToolBox HumanTool (`POST /v1/human/tool`) 调用指定插件。"""
         clean_name = str(tool_name or "").strip()
@@ -115,11 +179,14 @@ class VcpBridgeClient:
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.settings.human_tool_token}",
         }
-        try:
-            async with self._build_client(timeout_seconds) as client:
-                response = await client.post(url, headers=headers, json=payload)
-        except httpx.HTTPError as exc:
-            raise VcpClientError(f"无法连接 HumanTool 服务（{type(exc).__name__}）。") from None
+        response = await self._post_json(
+            url,
+            headers=headers,
+            payload=payload,
+            timeout_seconds=timeout_seconds,
+            service_label="HumanTool 服务",
+            retry_on_read_error=retry_on_read_error,
+        )
 
         text = response.text
         try:
@@ -149,11 +216,14 @@ class VcpBridgeClient:
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.settings.memory_token}",
         }
-        try:
-            async with self._build_client(timeout_seconds) as client:
-                response = await client.post(url, headers=headers, json=body)
-        except httpx.HTTPError as exc:
-            raise VcpClientError(f"无法连接 VCP 主服务（{type(exc).__name__}）。") from None
+        response = await self._post_json(
+            url,
+            headers=headers,
+            payload=body,
+            timeout_seconds=timeout_seconds,
+            service_label="VCP 主服务",
+            retry_on_read_error=True,
+        )
 
         if response.is_error:
             hints = {
@@ -175,46 +245,68 @@ class VcpBridgeClient:
         return data
 
     async def probe_health(self) -> dict[str, Any]:
-        """探测 VCP 各核心通道健康状况与资源规模。"""
+        """并发探测 VCP 各核心通道健康状况与资源规模。"""
         health: dict[str, Any] = {
             "memoryApi": False,
             "humanTool": False,
             "antigravityBridge": False,
             "projectForge": False,
         }
-        if self.settings.memory_token and is_endpoint_allowed(self.settings.vcp_url):
-            try:
-                async with self._build_client(3.0) as client:
-                    res = await client.post(
-                        f"{self.settings.vcp_url}/v1/memory/search",
-                        headers={
-                            "Content-Type": "application/json",
-                            "Authorization": f"Bearer {self.settings.memory_token}",
-                        },
-                        json={},
-                    )
-                    # 400 表示路由已挂载且 Bearer 鉴权通过
-                    health["memoryApi"] = res.status_code in (200, 400)
-            except httpx.HTTPError:
-                health["memoryApi"] = False
 
-        if self.settings.human_tool_token:
+        async def _probe_memory() -> bool:
+            if not (self.settings.memory_token and is_endpoint_allowed(self.settings.vcp_url)):
+                return False
             try:
-                res = await self.call_human_tool("AntigravityBridge", {"command": "list"}, timeout_seconds=4.0)
-                health["humanTool"] = True
-                health["antigravityBridge"] = bool(
-                    isinstance(res, dict) and (res.get("status") == "success" or res.get("result"))
+                res = await self._get_http_client().post(
+                    f"{self.settings.vcp_url}/v1/memory/search",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {self.settings.memory_token}",
+                    },
+                    json={},
+                    timeout=httpx.Timeout(3.0),
                 )
-            except VcpClientError as exc:
-                if "HTTP 4" in str(exc) or "HTTP 5" in str(exc):
-                    health["humanTool"] = True
+                return res.status_code in (200, 400)
+            except httpx.HTTPError:
+                return False
 
-            if health["humanTool"]:
-                try:
-                    pf = await self.call_human_tool("ProjectForge", {"command": "ListWorkspaces"}, timeout_seconds=5.0)
-                    health["projectForge"] = not (isinstance(pf, dict) and pf.get("status") == "error")
-                except VcpClientError:
-                    health["projectForge"] = False
+        async def _probe_bridge() -> tuple[bool, bool]:
+            if not self.settings.human_tool_token:
+                return False, False
+            try:
+                res = await self.call_human_tool(
+                    "AntigravityBridge",
+                    {"command": "list"},
+                    timeout_seconds=4.0,
+                    retry_on_read_error=True,
+                )
+                return True, bool(isinstance(res, dict) and (res.get("status") == "success" or res.get("result")))
+            except VcpClientError as exc:
+                return ("HTTP 4" in str(exc) or "HTTP 5" in str(exc)), False
+
+        async def _probe_pf() -> tuple[bool, bool]:
+            if not self.settings.human_tool_token:
+                return False, False
+            try:
+                pf = await self.call_human_tool(
+                    "ProjectForge",
+                    {"command": "ListWorkspaces"},
+                    timeout_seconds=5.0,
+                    retry_on_read_error=True,
+                )
+                return True, not (isinstance(pf, dict) and pf.get("status") == "error")
+            except VcpClientError as exc:
+                return ("HTTP 4" in str(exc) or "HTTP 5" in str(exc)), False
+
+        mem_ok, (ht_bridge, bridge_ok), (ht_pf, pf_ok) = await asyncio.gather(
+            _probe_memory(),
+            _probe_bridge(),
+            _probe_pf(),
+        )
+        health["memoryApi"] = mem_ok
+        health["humanTool"] = bool(ht_bridge or ht_pf)
+        health["antigravityBridge"] = bridge_ok
+        health["projectForge"] = pf_ok if health["humanTool"] else False
 
         agents_state = load_agents(self.settings)
         plugins = scan_vcp_plugins(self.settings)
@@ -277,6 +369,7 @@ class VcpBridgeClient:
                     "AntigravityBridge",
                     {"command": "read", "agentName": agent["name"], "limit": limit},
                     timeout_seconds=6.0,
+                    retry_on_read_error=True,
                 )
                 one_ring_data = unwrap_tool_payload(raw)
             except VcpClientError as exc:
@@ -363,6 +456,7 @@ class VcpBridgeClient:
                         "maxChars": max(1000, min(16000, int(max_chars))),
                     },
                     timeout_seconds=12.0,
+                    retry_on_read_error=True,
                 )
                 parsed = unwrap_tool_payload(raw)
                 if isinstance(parsed, dict) and parsed.get("source") == "vcp-native-rag":
@@ -514,29 +608,39 @@ class VcpBridgeClient:
                 args["startDate"] = start_date.strip()
             if end_date.strip():
                 args["endDate"] = end_date.strip()
-            return await self.call_human_tool("DailyNoteManager", args, timeout_seconds=30.0)
+            return await self.call_human_tool("DailyNoteManager", args, timeout_seconds=30.0, retry_on_read_error=True)
 
         clean_query = str(query or "").strip()
         if not clean_query:
             raise VcpClientError("非 list 模式下 query 不能为空。")
+
+        resolved_folder = folder.strip()
+        effective_mode = mode
+        if effective_mode == "bm25" and not resolved_folder:
+            state = load_agents(self.settings)
+            active_agent = _resolve_agent_record(state, None)
+            if active_agent:
+                diaries = [str(d).strip() for d in (active_agent.get("diaries") or []) if str(d).strip()]
+                personal = next((d for d in diaries if not d.startswith("公共")), "")
+                resolved_folder = personal or str(active_agent.get("maid") or "").strip() or (diaries[0] if diaries else "")
+            if not resolved_folder:
+                effective_mode = "text"
 
         search_args: dict[str, Any] = {
             "query": clean_query,
             "root_path": root_path.strip() or "dailynote",
             "max_results": max(1, min(200, int(max_results))),
         }
-        if folder.strip():
-            search_args["folder"] = folder.strip()
-        if mode == "bm25":
-            if not folder.strip():
-                raise VcpClientError("DailyNoteSearcher 的 bm25 模式要求指定 folder（日记本目录名）。")
+        if resolved_folder:
+            search_args["folder"] = resolved_folder
+        if effective_mode == "bm25":
             search_args["mode"] = "bm25"
             search_args["bm25_limit"] = max(1, min(100, int(bm25_limit)))
             search_args["bm25_search_mode"] = "tag" if bm25_search_mode == "tag" else "body"
         else:
             search_args["is_regex"] = bool(is_regex)
             search_args["context_lines"] = max(0, min(10, int(context_lines)))
-        return await self.call_human_tool("DailyNoteSearcher", search_args, timeout_seconds=30.0)
+        return await self.call_human_tool("DailyNoteSearcher", search_args, timeout_seconds=30.0, retry_on_read_error=True)
 
     async def onering_read(self, *, agent_name: str = "", limit: int = 10) -> Any:
         """读取指定 Agent 的 OneRingMemo 短期摘要与跨端流水。"""
@@ -551,6 +655,7 @@ class VcpBridgeClient:
             "AntigravityBridge",
             {"command": "read", "agentName": target, "limit": clamped_limit},
             timeout_seconds=10.0,
+            retry_on_read_error=True,
         )
         return unwrap_tool_payload(raw)
 
@@ -613,18 +718,22 @@ class VcpBridgeClient:
         *,
         keyword: str = "",
         plugin_type: str = "all",
+        origin: str = "all",
         include_non_callable: bool = False,
     ) -> dict[str, Any]:
-        """扫描并过滤 VCPToolBox 本地已启用插件清单，返回紧凑目录。"""
+        """扫描并过滤 VCPToolBox 与 VCPChat 分布式已启用插件清单，返回紧凑目录。"""
         plugins = scan_vcp_plugins(self.settings)
         kw = str(keyword or "").strip().lower()
         ptype = str(plugin_type or "all").strip().lower()
+        orig = str(origin or "all").strip().lower()
 
         filtered = []
         for plugin in plugins:
             if not include_non_callable and not plugin["callable"]:
                 continue
             if ptype != "all" and plugin["pluginType"].lower() != ptype:
+                continue
+            if orig != "all" and plugin.get("origin", "toolbox").lower() != orig:
                 continue
             if kw:
                 haystack = " ".join([
@@ -639,6 +748,8 @@ class VcpBridgeClient:
                 "name": plugin["name"],
                 "displayName": plugin["displayName"],
                 "pluginType": plugin["pluginType"],
+                "origin": plugin.get("origin", "toolbox"),
+                "requiresVcpChat": bool(plugin.get("requiresVcpChat")),
                 "callable": plugin["callable"],
                 "commands": plugin["commandNames"],
                 "summary": plugin["description"][:180],
@@ -647,7 +758,7 @@ class VcpBridgeClient:
         return {
             "total": len(filtered),
             "tools": filtered,
-            "note": "未出现在本地目录中的 VCPChat 前端分布式工具（如已连线的 ProjectForge / FileOperator / PowerShellExecutor）仍可尝试通过 vcp_call_tool 直接调用。",
+            "note": "origin='distributed' 且 requiresVcpChat=true 的插件需要本机保持 VCPChat 桌面客户端在线；调用前可用 vcp_get_tool_detail 查看完整参数。",
         }
 
     def get_tool_detail(self, tool_name: str) -> dict[str, Any]:
@@ -689,5 +800,5 @@ class VcpBridgeClient:
             args["status"] = status
         if search.strip():
             args["search"] = search.strip()
-        raw = await self.call_human_tool("ToolCallRecordQuery", args, timeout_seconds=15.0)
+        raw = await self.call_human_tool("ToolCallRecordQuery", args, timeout_seconds=15.0, retry_on_read_error=True)
         return unwrap_tool_payload(raw)

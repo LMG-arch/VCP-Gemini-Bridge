@@ -455,55 +455,77 @@ def read_agent_persona(settings: VcpSettings, agent_entry: dict[str, Any]) -> st
     return ""
 
 
+def _parse_plugin_manifest(folder: Path, *, origin: str) -> dict[str, Any] | None:
+    """解析单个 VCP 插件目录的 plugin-manifest.json。"""
+    if not folder.is_dir() or folder.name.startswith(".") or folder.name.endswith(".block"):
+        return None
+    if (folder / ".block").exists():
+        return None
+    manifest_path = folder / "plugin-manifest.json"
+    if not manifest_path.is_file():
+        return None
+    manifest = read_json_safe(manifest_path)
+    if not isinstance(manifest, dict):
+        return None
+    name = str(manifest.get("name") or folder.name).strip()
+    if not name:
+        return None
+
+    plugin_type = str(manifest.get("pluginType") or "").strip()
+    capabilities = manifest.get("capabilities") if isinstance(manifest.get("capabilities"), dict) else {}
+    invocations = capabilities.get("invocationCommands")
+    commands: list[dict[str, Any]] = []
+    if isinstance(invocations, list):
+        for cmd in invocations:
+            if not isinstance(cmd, dict):
+                continue
+            cmd_name = str(cmd.get("command") or cmd.get("commandIdentifier") or "").strip()
+            commands.append({
+                "command": cmd_name,
+                "commandIdentifier": str(cmd.get("commandIdentifier") or cmd_name).strip(),
+                "description": str(cmd.get("description") or "").strip(),
+                "parameters": cmd.get("parameters") if isinstance(cmd.get("parameters"), list) else [],
+                "example": str(cmd.get("example") or "").strip(),
+            })
+
+    return {
+        "name": name,
+        "folder": folder.name,
+        "displayName": str(manifest.get("displayName") or name).strip(),
+        "description": str(manifest.get("description") or "").strip(),
+        "version": str(manifest.get("version") or "1.0.0").strip(),
+        "pluginType": plugin_type,
+        "origin": origin,
+        "requiresVcpChat": origin == "distributed",
+        "callable": bool(commands) and plugin_type in {"synchronous", "asynchronous", "hybridservice"},
+        "commands": commands,
+        "commandNames": [c["commandIdentifier"] or c["command"] for c in commands if (c["commandIdentifier"] or c["command"])],
+        "hasJev": isinstance(manifest.get("jev"), dict),
+    }
+
+
 def scan_vcp_plugins(settings: VcpSettings) -> list[dict[str, Any]]:
-    """扫描 VCPToolBox/Plugin 下已启用的插件清单，排除 .block 禁用项与非工具内部插件。"""
-    if not settings.vcp_toolbox_root:
-        return []
-    plugin_root = settings.vcp_toolbox_root / "Plugin"
-    if not plugin_root.is_dir():
-        return []
+    """合并扫描 VCPToolBox/Plugin 与 VCPChat/VCPDistributedServer/Plugin 下已启用的插件清单。"""
+    roots: list[tuple[Path, str]] = []
+    if settings.vcp_toolbox_root:
+        roots.append((settings.vcp_toolbox_root / "Plugin", "toolbox"))
+    if settings.vcp_chat_root:
+        roots.append((settings.vcp_chat_root / "VCPDistributedServer" / "Plugin", "distributed"))
 
     plugins: list[dict[str, Any]] = []
-    for folder in sorted(plugin_root.iterdir(), key=lambda p: p.name.lower()):
-        if not folder.is_dir() or folder.name.startswith("."):
+    seen_names: set[str] = set()
+    for plugin_root, origin in roots:
+        if not plugin_root.is_dir():
             continue
-        manifest_path = folder / "plugin-manifest.json"
-        if not manifest_path.is_file():
-            continue
-        manifest = read_json_safe(manifest_path)
-        if not isinstance(manifest, dict):
-            continue
-        name = str(manifest.get("name") or folder.name).strip()
-        if not name:
-            continue
+        for folder in sorted(plugin_root.iterdir(), key=lambda p: p.name.lower()):
+            entry = _parse_plugin_manifest(folder, origin=origin)
+            if entry is None:
+                continue
+            key = entry["name"].lower()
+            if key in seen_names:
+                continue
+            seen_names.add(key)
+            plugins.append(entry)
 
-        plugin_type = str(manifest.get("pluginType") or "").strip()
-        capabilities = manifest.get("capabilities") if isinstance(manifest.get("capabilities"), dict) else {}
-        invocations = capabilities.get("invocationCommands")
-        commands: list[dict[str, Any]] = []
-        if isinstance(invocations, list):
-            for cmd in invocations:
-                if not isinstance(cmd, dict):
-                    continue
-                cmd_name = str(cmd.get("command") or cmd.get("commandIdentifier") or "").strip()
-                commands.append({
-                    "command": cmd_name,
-                    "commandIdentifier": str(cmd.get("commandIdentifier") or cmd_name).strip(),
-                    "description": str(cmd.get("description") or "").strip(),
-                    "parameters": cmd.get("parameters") if isinstance(cmd.get("parameters"), list) else [],
-                    "example": str(cmd.get("example") or "").strip(),
-                })
-
-        plugins.append({
-            "name": name,
-            "folder": folder.name,
-            "displayName": str(manifest.get("displayName") or name).strip(),
-            "description": str(manifest.get("description") or "").strip(),
-            "version": str(manifest.get("version") or "1.0.0").strip(),
-            "pluginType": plugin_type,
-            "callable": bool(commands) and plugin_type in {"synchronous", "asynchronous", "hybridservice"},
-            "commands": commands,
-            "commandNames": [c["commandIdentifier"] or c["command"] for c in commands if (c["commandIdentifier"] or c["command"])],
-            "hasJev": isinstance(manifest.get("jev"), dict),
-        })
+    plugins.sort(key=lambda item: item["name"].lower())
     return plugins

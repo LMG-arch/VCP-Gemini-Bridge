@@ -80,7 +80,14 @@ def main(argv: list[str] | None = None) -> int:
 
     state_dir = args.state_dir or default_state_dir()
     manager = DesktopBridgeManager(state_dir=state_dir)
-    app, _ = build_desktop_app(manager, ui_port=args.ui_port)
+    server_ref: dict[str, uvicorn.Server] = {}
+
+    def request_shutdown() -> None:
+        instance = server_ref.get("server")
+        if instance is not None:
+            instance.should_exit = True
+
+    app, _ = build_desktop_app(manager, ui_port=args.ui_port, shutdown_cb=request_shutdown)
 
     config = uvicorn.Config(
         app,
@@ -92,6 +99,7 @@ def main(argv: list[str] | None = None) -> int:
         ws="none",
     )
     server = uvicorn.Server(config)
+    server_ref["server"] = server
 
     if not args.no_window:
         def _launch_when_ready() -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import asynccontextmanager
 from datetime import datetime
 import hmac
 import json
@@ -243,7 +244,8 @@ class DesktopBridgeManager:
         self._proc: subprocess.Popen[str] | None = None
         self._proc_port: int | None = None
         self._proc_mount: str | None = None
-        self._logs: deque[dict[str, str]] = deque(maxlen=300)
+        self._cached_client: VcpBridgeClient | None = None
+        self._logs: deque[dict[str, Any]] = deque(maxlen=300)
         self.log("info", "桌面控制设置中心已就绪。")
 
     def log(self, level: str, message: str) -> None:
@@ -400,11 +402,22 @@ class DesktopBridgeManager:
             filtered.append(entry)
 
         filtered.sort(key=lambda item: _parse_ts(item.get("ts")), reverse=True)
+        total_matched = len(filtered)
+        page_items = filtered[:clean_limit]
+        if norm_source == "all" and not clean_search and total_matched > clean_limit:
+            has_local = any(item["source"] in {"mcp", "console"} for item in page_items)
+            if not has_local:
+                local_head = [item for item in filtered if item["source"] in {"mcp", "console"}][:15]
+                tcr_keep = max(0, clean_limit - len(local_head))
+                tcr_head = [item for item in filtered if item["source"] == "tcr"][:tcr_keep]
+                page_items = sorted([*local_head, *tcr_head], key=lambda item: _parse_ts(item.get("ts")), reverse=True)
+
         return {
             "ok": True,
-            "logs": filtered[:clean_limit],
+            "logs": page_items,
+            "hasMore": total_matched > len(page_items),
             "counts": {
-                "total": len(filtered),
+                "total": total_matched,
                 "mcp": counts["mcp"],
                 "tcr": counts["tcr"],
                 "tcrTotal": tcr_total,
@@ -418,7 +431,15 @@ class DesktopBridgeManager:
 
     def _build_vcp_client(self) -> VcpBridgeClient:
         settings = load_vcp_settings(state_dir=self.state_dir)
-        return VcpBridgeClient(settings, transport=self._transport)
+        if self._cached_client is not None and self._cached_client.settings == settings:
+            return self._cached_client
+        self._cached_client = VcpBridgeClient(settings, transport=self._transport)
+        return self._cached_client
+
+    async def aclose(self) -> None:
+        if self._cached_client is not None:
+            await self._cached_client.aclose()
+            self._cached_client = None
 
     def _ensure_key(self) -> bytes:
         return load_or_create_endpoint_key(self.state_dir, create=True)
@@ -512,13 +533,18 @@ class DesktopBridgeManager:
             return {"available": True, "hostname": host, "funnel": "on", "proxy": proxy, "otherHandlers": other, "message": "Funnel 公网转发运行中"}
         if s_info["state"] == "off" and f_info["state"] == "off":
             return {"available": True, "hostname": host, "funnel": "off", "proxy": "", "otherHandlers": other, "message": "Funnel 未开启"}
+        conflict_proxy = f_info["proxy"] or s_info["proxy"]
+        if conflict_proxy == "http://127.0.0.1:18770":
+            conflict_msg = f"目标路径 {norm_mount or '/'} 当前由浏览器扩展托管服务（127.0.0.1:18770）占用"
+        else:
+            conflict_msg = f"目标路径 {norm_mount or '/'} 已被其他目标占用（{conflict_proxy or '未知'}）"
         return {
             "available": True,
             "hostname": host,
             "funnel": "conflict",
-            "proxy": f_info["proxy"] or s_info["proxy"],
+            "proxy": conflict_proxy,
             "otherHandlers": other,
-            "message": f"目标路径 {norm_mount or '/'} 已被其他目标占用（{f_info['proxy'] or s_info['proxy'] or '未知'}）",
+            "message": conflict_msg,
         }
 
     async def get_full_state(self) -> dict[str, Any]:
@@ -529,6 +555,9 @@ class DesktopBridgeManager:
         key = self._ensure_key()
 
         running, live_status, source_desc = await self.inspect_service_running(port)
+        ext_running = False
+        if port != 18770:
+            ext_running, _, _ = await self.inspect_service_running(18770)
         ts = await run_in_threadpool(self.inspect_tailscale, port, mount_path)
 
         if live_status:
@@ -549,6 +578,7 @@ class DesktopBridgeManager:
                 "source": source_desc,
                 "urlPreview": self._masked_url_preview(ts.get("hostname"), port, mount_path, key),
                 "hasPublicHost": bool(ts.get("hostname")),
+                "extensionHostRunning": ext_running,
             },
             "tailscale": ts,
             "vcp": vcp_info,
@@ -737,12 +767,29 @@ class DesktopBridgeManager:
         client = self._build_vcp_client()
         return await client.activate_agent(agent_name, include_onering=include_onering, onering_limit=6)
 
-    async def list_tools(self, *, keyword: str = "", plugin_type: str = "all", include_non_callable: bool = False) -> dict[str, Any]:
+    async def list_tools(
+        self,
+        *,
+        keyword: str = "",
+        plugin_type: str = "all",
+        origin: str = "all",
+        include_non_callable: bool = False,
+    ) -> dict[str, Any]:
         return self._build_vcp_client().list_tools(
             keyword=keyword,
             plugin_type=plugin_type,
+            origin=origin,
             include_non_callable=include_non_callable,
         )
+
+    async def open_state_dir(self) -> dict[str, Any]:
+        """在 Windows 资源管理器中打开本地独立状态目录（含 config.json）。"""
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        explorer = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "explorer.exe"
+        await run_in_threadpool(
+            lambda: subprocess.Popen([str(explorer), str(self.state_dir)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        )
+        return {"ok": True, "path": str(self.state_dir)}
 
     async def get_tool_detail(self, tool_name: str) -> dict[str, Any]:
         return self._build_vcp_client().get_tool_detail(tool_name)
@@ -761,6 +808,7 @@ def build_desktop_app(
     *,
     ui_port: int = DEFAULT_UI_PORT,
     session_token: str | None = None,
+    shutdown_cb: Any = None,
 ) -> tuple[Starlette, str]:
     """构建带本地回环与 Session Token 校验的桌面端设置面板 ASGI 应用。"""
     token = session_token or secrets.token_hex(24)
@@ -877,8 +925,26 @@ def build_desktop_app(
         async def handle(req: Request) -> dict[str, Any]:
             kw = req.query_params.get("keyword", "")
             ptype = req.query_params.get("pluginType", "all")
+            orig = req.query_params.get("origin", "all")
             inc = req.query_params.get("includeNonCallable", "").lower() == "true"
-            return await manager.list_tools(keyword=kw, plugin_type=ptype, include_non_callable=inc)
+            return await manager.list_tools(keyword=kw, plugin_type=ptype, origin=orig, include_non_callable=inc)
+        return await api_wrapper(request, handle)
+
+    async def api_config_open_dir(request: Request) -> Response:
+        return await api_wrapper(request, lambda _req: manager.open_state_dir())
+
+    async def api_console_exit(request: Request) -> Response:
+        async def handle(req: Request) -> dict[str, Any]:
+            body = await _read_json(req)
+            if body.get("stopService"):
+                try:
+                    await manager.stop_service()
+                except ConfigError:
+                    pass
+            await manager.aclose()
+            if callable(shutdown_cb):
+                shutdown_cb()
+            return {"ok": True, "exiting": True}
         return await api_wrapper(request, handle)
 
     async def api_tool_detail(request: Request) -> Response:
@@ -946,6 +1012,8 @@ def build_desktop_app(
         Route("/api/url/copy", api_url_copy, methods=["POST"]),
         Route("/api/key/rotate", api_key_rotate, methods=["POST"]),
         Route("/api/config", api_config_save, methods=["POST"]),
+        Route("/api/config/open-dir", api_config_open_dir, methods=["POST"]),
+        Route("/api/console/exit", api_console_exit, methods=["POST"]),
         Route("/api/agents", api_agents, methods=["GET"]),
         Route("/api/agents/preview", api_agent_preview, methods=["POST"]),
         Route("/api/tools", api_tools, methods=["GET"]),
@@ -955,4 +1023,11 @@ def build_desktop_app(
         Route("/api/call-logs", api_call_logs, methods=["GET"]),
         Route("/api/logs/clear", api_logs_clear, methods=["POST"]),
     ]
-    return Starlette(routes=routes), token
+    @asynccontextmanager
+    async def desktop_lifespan(_app: Starlette):
+        try:
+            yield
+        finally:
+            await manager.aclose()
+
+    return Starlette(routes=routes, lifespan=desktop_lifespan), token

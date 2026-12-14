@@ -19,7 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import server as mcp_server  # noqa: E402
-from vcp_client import VcpBridgeClient, VcpClientError, unwrap_tool_payload  # noqa: E402
+from vcp_client import VcpBridgeClient, VcpClientError, format_result_text, unwrap_tool_payload  # noqa: E402
 from vcp_config import (  # noqa: E402
     ConfigError,
     VcpSettings,
@@ -103,12 +103,25 @@ class ConfigTests(unittest.TestCase):
                 "pluginType": "synchronous",
             }), encoding="utf-8")
 
-            settings = VcpSettings(vcp_toolbox_root=root)
+            chat_root = root / "chat"
+            dist_pf = chat_root / "VCPDistributedServer" / "Plugin" / "ProjectForge"
+            dist_pf.mkdir(parents=True)
+            (dist_pf / "plugin-manifest.json").write_text(json.dumps({
+                "name": "ProjectForge",
+                "displayName": "V工程",
+                "pluginType": "hybridservice",
+                "capabilities": {"invocationCommands": [{"commandIdentifier": "ListWorkspaces", "description": "工作区"}]},
+            }), encoding="utf-8")
+
+            settings = VcpSettings(vcp_toolbox_root=root, vcp_chat_root=chat_root)
             agents = load_agents(settings)
             self.assertEqual([a["name"] for a in agents["agents"]], ["Nova"])
             plugins = scan_vcp_plugins(settings)
-            self.assertEqual([p["name"] for p in plugins], ["Calc"])
+            self.assertEqual([p["name"] for p in plugins], ["Calc", "ProjectForge"])
             self.assertTrue(plugins[0]["callable"])
+            self.assertEqual(plugins[0]["origin"], "toolbox")
+            self.assertEqual(plugins[1]["origin"], "distributed")
+            self.assertTrue(plugins[1]["requiresVcpChat"])
 
 
 class ClientTests(unittest.IsolatedAsyncioTestCase):
@@ -200,6 +213,61 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             await client.projectforge(command="ListProjects", agent_name="DeepSeekOfficial")
             self.assertEqual(captured[-1]["name"], "ProjectForge")
             self.assertEqual(captured[-1]["arguments"]["maid"], "DeepSeek")
+
+            # bm25 未传 folder 时自动补全当前 activeAgent 的默认目录
+            await client.diary_search(mode="bm25", query="桥接")
+            self.assertEqual(captured[-1]["name"], "DailyNoteSearcher")
+            self.assertEqual(captured[-1]["arguments"]["folder"], "DeepSeek")
+            await client.aclose()
+
+    async def test_read_error_semantics_retry_and_format_truncation(self) -> None:
+        attempts = {"diary": 0, "mutating": 0}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            if body["name"] == "DailyNoteSearcher":
+                attempts["diary"] += 1
+                if attempts["diary"] == 1:
+                    raise httpx.ReadError("peer closed", request=request)
+                return httpx.Response(200, json={"status": "success", "hits": []})
+            if body["name"] == "SciCalculator":
+                attempts["mutating"] += 1
+                raise httpx.ReadError("peer restarted", request=request)
+            raise httpx.ConnectError("connection refused", request=request)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            studio = Path(tmp) / "studio"
+            (studio / "agents").mkdir(parents=True)
+            (studio / "agents" / "registry.json").write_text(json.dumps({
+                "activeAgent": "Nova",
+                "agents": [{"name": "Nova", "maid": "Nova", "diaries": ["Nova"]}],
+            }), encoding="utf-8")
+            client = VcpBridgeClient(
+                VcpSettings(human_tool_token="ht-token", studio_root=studio),
+                transport=httpx.MockTransport(handler),
+            )
+            # 只读接口 ReadError 自动重试一次并成功
+            res = await client.diary_search(mode="bm25", query="测试")
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(attempts["diary"], 2)
+
+            # 通用 call_human_tool 默认不自动重试，且错误提示区分通信中断
+            with self.assertRaises(VcpClientError) as ctx:
+                await client.call_human_tool("SciCalculator", {"expression": "1+1"})
+            self.assertEqual(attempts["mutating"], 1)
+            self.assertIn("通信中断", str(ctx.exception))
+
+            # ConnectError 语义区分
+            with self.assertRaises(VcpClientError) as ctx2:
+                await client.call_human_tool("OtherTool", {})
+            self.assertIn("无法连接", str(ctx2.exception))
+            await client.aclose()
+
+        long_text = ("HEAD_" * 400) + ("MID_" * 1000) + ("_TAIL" * 300)
+        trimmed = format_result_text(long_text, max_chars=2500)
+        self.assertTrue(trimmed.startswith("HEAD_"))
+        self.assertTrue(trimmed.endswith("_TAIL"))
+        self.assertIn("中间已省略", trimmed)
 
 
 class McpServerAsgiTests(unittest.IsolatedAsyncioTestCase):
@@ -469,11 +537,17 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(load_or_create_endpoint_key(state_dir, create=False), k2)
 
             # 2. 桌面后端 ASGI 端到端测试
+            exited = {"flag": False}
             manager = desktop_server.DesktopBridgeManager(
                 state_dir=state_dir,
                 transport=httpx.MockTransport(backend_handler),
             )
-            app, token = desktop_server.build_desktop_app(manager, ui_port=18771, session_token="test-desktop-token")
+            app, token = desktop_server.build_desktop_app(
+                manager,
+                ui_port=18771,
+                session_token="test-desktop-token",
+                shutdown_cb=lambda: exited.__setitem__("flag", True),
+            )
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18771") as http:
                 # 首页注入 token 且拦截非法 Host
@@ -568,14 +642,27 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cfg_res.status_code, 200)
                 self.assertFalse(load_local_bridge_config(state_dir)["hasLocalMemoryToken"])
 
-            # 3. Funnel 共存路由检测
+                # 控制中心安全退出接口
+                exit_res = await http.post("/api/console/exit", headers=auth_headers, json={"stopService": False})
+                self.assertEqual(exit_res.status_code, 200)
+                self.assertTrue(exited["flag"])
+
+            # 3. Funnel 共存路由与 18770 扩展端口识别检测
             ts_cfg = {
                 "TCP": {"443": {"HTTPS": True}},
-                "Web": {"node.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8765"}}}},
+                "Web": {
+                    "node.ts.net:443": {
+                        "Handlers": {
+                            "/": {"Proxy": "http://127.0.0.1:8765"},
+                            "/vcp": {"Proxy": "http://127.0.0.1:18770"},
+                        }
+                    }
+                },
                 "AllowFunnel": {"node.ts.net:443": True},
             }
             inspected = desktop_server.inspect_funnel_handler(ts_cfg, "node.ts.net:443", "/vcp", "http://127.0.0.1:8770")
-            self.assertEqual(inspected["state"], "off")
+            self.assertEqual(inspected["state"], "conflict")
+            self.assertEqual(inspected["proxy"], "http://127.0.0.1:18770")
             self.assertEqual(inspected["otherHandlers"], {"/": "http://127.0.0.1:8765"})
 
 

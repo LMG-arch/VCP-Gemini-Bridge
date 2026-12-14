@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import asynccontextmanager
 from datetime import datetime
 from functools import wraps
 import hmac
@@ -13,6 +14,7 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import sys
 import threading
 import time
 from typing import Annotated, Any
@@ -557,12 +559,14 @@ def build_app(
     async def vcp_list_tools(
         keyword: str = "",
         plugin_type: str = "all",
+        origin: str = "all",
         include_non_callable: bool = False,
     ) -> dict[str, Any]:
-        """列出本地已启用的 VCP 插件工具目录，支持按名称/功能关键词或 plugin_type（synchronous/asynchronous/hybridservice）筛选。"""
+        """列出本地与 VCPChat 分布式已启用插件目录，支持按关键词、plugin_type 或 origin（all/toolbox/distributed）筛选。"""
         return client.list_tools(
             keyword=keyword,
             plugin_type=plugin_type,
+            origin=origin,
             include_non_callable=include_non_callable,
         )
 
@@ -607,8 +611,21 @@ def build_app(
         )
         return result if isinstance(result, dict) else {"result": format_result_text(result)}
 
+    streamable_app = mcp.streamable_http_app()
+    orig_lifespan = streamable_app.router.lifespan_context
+
+    @asynccontextmanager
+    async def managed_lifespan(app_instance: Any):
+        try:
+            async with orig_lifespan(app_instance):
+                yield
+        finally:
+            await client.aclose()
+
+    streamable_app.router.lifespan_context = managed_lifespan
+
     return SecretEndpoint(
-        mcp.streamable_http_app(),
+        streamable_app,
         key,
         host,
         port,
@@ -636,6 +653,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     args = parse_args(argv)
     logging.disable(logging.CRITICAL)
     try:
