@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
 from functools import wraps
@@ -386,7 +387,7 @@ def build_app(
                         "result": redact_log_value(result, max_str=3200) if status == "success" else None,
                         "error": error_msg or None,
                     }
-                    append_mcp_call_log(log_state_dir, entry)
+                    await asyncio.to_thread(append_mcp_call_log, log_state_dir, entry)
                     tcr_suffix = f" ({record_id})" if record_id else ""
                     print(
                         f"[CALL] {display_name} · {status} · {duration_ms}ms{tcr_suffix}",
@@ -618,6 +619,7 @@ def build_app(
     async def managed_lifespan(app_instance: Any):
         try:
             async with orig_lifespan(app_instance):
+                await client.warmup()
                 yield
         finally:
             await client.aclose()
@@ -705,6 +707,8 @@ def main(argv: list[str] | None = None) -> int:
             proxy_headers=False,
             ws="none",
             limit_concurrency=32,
+            timeout_keep_alive=65,
+            backlog=64,
         )
         server = uvicorn.Server(config)
         server_ref["server"] = server

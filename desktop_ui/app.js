@@ -13,6 +13,8 @@ let activeLogSource = "all";
 let lastCallLogs = [];
 let lastKnownTcrTotal = 0;
 const expandedLogIds = new Set();
+const tcrDetailCache = new Map();
+const tcrLoadingIds = new Set();
 
 function toast(text, tone = "info") {
   const container = byId("toast-container");
@@ -119,6 +121,9 @@ function renderState(state) {
   // 同步设置表单
   byId("cfg-port").value = String(cfg.port || 8770);
   byId("cfg-mount").value = cfg.mountPath || "/vcp";
+  byId("cfg-auto-start").checked = cfg.autoStartService !== false;
+  byId("cfg-auto-keepalive").checked = cfg.autoKeepAlive !== false;
+  byId("cfg-win-startup").checked = cfg.windowsStartup === true;
   byId("cfg-vcp-url").value = cfg.vcpUrl || "";
   byId("cfg-ht-url").value = cfg.humanToolUrl || "";
   byId("cfg-user").value = cfg.defaultUserName || "";
@@ -138,7 +143,7 @@ function renderState(state) {
 
 async function refreshState(silent = false) {
   try {
-    const state = await api("/api/state");
+    const state = await api(silent ? "/api/state" : "/api/state?force=1");
     renderState(state);
     if (!silent) toast("状态已刷新。", "success");
   } catch (err) {
@@ -165,6 +170,9 @@ function readConfigPayload() {
   return {
     port: Number(byId("cfg-port").value || 8770),
     mountPath: byId("cfg-mount").value.trim() || "/vcp",
+    autoStartService: Boolean(byId("cfg-auto-start")?.checked),
+    autoKeepAlive: Boolean(byId("cfg-auto-keepalive")?.checked),
+    windowsStartup: Boolean(byId("cfg-win-startup")?.checked),
     vcpUrl: byId("cfg-vcp-url").value.trim(),
     humanToolUrl: byId("cfg-ht-url").value.trim(),
     defaultUserName: byId("cfg-user").value.trim(),
@@ -348,8 +356,11 @@ function renderCallLogItem(row, index) {
 
   let detailHtml = "";
   if (hasDetail && isExpanded) {
-    const argsText = formatJsonBlock(row.arguments);
-    const resultText = row.error ? `错误：${row.error}\n${formatJsonBlock(row.result)}` : formatJsonBlock(row.result);
+    const isLazyLoading = row.source === "tcr" && row.recordId && !row.detailLoaded && tcrLoadingIds.has(row.recordId);
+    const argsText = isLazyLoading ? "正在从 VCP 审计库按需加载完整参数…" : formatJsonBlock(row.arguments);
+    const resultText = isLazyLoading
+      ? "正在按需加载完整返回值…"
+      : (row.error ? `错误：${row.error}\n${formatJsonBlock(row.result)}` : formatJsonBlock(row.result));
     detailHtml = `
       <div class="log-detail">
         <div class="log-detail-meta">
@@ -416,7 +427,12 @@ async function refreshLogs(silent = true) {
       }
     }
 
-    lastCallLogs = Array.isArray(data.logs) ? data.logs : [];
+    lastCallLogs = (Array.isArray(data.logs) ? data.logs : []).map((row) => {
+      if (row.source === "tcr" && row.recordId && tcrDetailCache.has(row.recordId)) {
+        return tcrDetailCache.get(row.recordId);
+      }
+      return row;
+    });
     const list = byId("log-list");
     list.innerHTML = lastCallLogs.map((row, idx) => renderCallLogItem(row, idx)).join("") || '<div class="muted-text">暂无符合条件的调用日志。</div>';
     const moreBar = byId("log-more-bar");
@@ -468,6 +484,7 @@ if (savedTheme === "light" || savedTheme === "dark") {
 
 // 总览控制按钮
 byId("btn-refresh-all").addEventListener("click", () => refreshState(false));
+byId("btn-ensure-online")?.addEventListener("click", (e) => runButtonAction(e.currentTarget, () => api("/api/service/ensure-online", { method: "POST" }), "已自动启动服务并接通 Funnel。"));
 byId("btn-svc-start").addEventListener("click", (e) => runButtonAction(e.currentTarget, () => api("/api/service/start", { method: "POST" }), "VCP MCP 服务已启动。"));
 byId("btn-svc-stop").addEventListener("click", (e) => runButtonAction(e.currentTarget, () => api("/api/service/stop", { method: "POST" }), "VCP MCP 服务已停止。"));
 byId("btn-svc-restart").addEventListener("click", (e) => runButtonAction(e.currentTarget, () => api("/api/service/restart", { method: "POST" }), "VCP MCP 服务已重启。"));
@@ -618,14 +635,37 @@ byId("log-list").addEventListener("click", async (event) => {
   const itemEl = summaryEl.closest(".log-item");
   if (!itemEl || !itemEl.classList.contains("has-detail")) return;
   const key = itemEl.dataset.logKey;
+  const idx = Number(itemEl.dataset.idx);
   if (!key) return;
-  if (expandedLogIds.has(key)) {
-    expandedLogIds.delete(key);
-  } else {
+  const willExpand = !expandedLogIds.has(key);
+  if (willExpand) {
     expandedLogIds.add(key);
+  } else {
+    expandedLogIds.delete(key);
+  }
+  const row = lastCallLogs[idx];
+  if (willExpand && row && row.source === "tcr" && row.recordId && !row.detailLoaded && !tcrLoadingIds.has(row.recordId)) {
+    const recId = row.recordId;
+    tcrLoadingIds.add(recId);
+    byId("log-list").innerHTML = lastCallLogs.map((r, i) => renderCallLogItem(r, i)).join("");
+    try {
+      const detailRes = await api(`/api/tcr/${encodeURIComponent(recId)}`);
+      if (detailRes?.item) {
+        if (tcrDetailCache.size >= 120) tcrDetailCache.clear();
+        tcrDetailCache.set(recId, detailRes.item);
+        const targetIdx = lastCallLogs.findIndex((r) => r.recordId === recId);
+        if (targetIdx >= 0) lastCallLogs[targetIdx] = detailRes.item;
+      }
+    } catch (err) {
+      toast(`加载完整审计详情失败：${err.message}`, "error");
+    } finally {
+      tcrLoadingIds.delete(recId);
+      byId("log-list").innerHTML = lastCallLogs.map((r, i) => renderCallLogItem(r, i)).join("");
+    }
+    return;
   }
   const list = byId("log-list");
-  list.innerHTML = lastCallLogs.map((row, idx) => renderCallLogItem(row, idx)).join("");
+  list.innerHTML = lastCallLogs.map((r, i) => renderCallLogItem(r, i)).join("");
 });
 
 byId("btn-refresh-logs").addEventListener("click", () => refreshLogs(false));

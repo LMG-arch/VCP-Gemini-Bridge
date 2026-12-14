@@ -97,6 +97,7 @@
           <button id="stop" class="btn btn-danger" type="button">停止服务</button>
           <button id="funnel_on" class="btn btn-secondary" type="button">开启 Funnel</button>
           <button id="funnel_off" class="btn btn-secondary" type="button">关闭 Funnel</button>
+          <button id="ensure_online" class="btn btn-primary btn-full" type="button">⚡ 一键启动并接通 Funnel</button>
           <button id="copy_url" class="btn btn-accent-outline btn-full" type="button">
             <span id="copy-url-label">复制 Gemini 连接地址</span>
           </button>
@@ -105,19 +106,35 @@
       <p id="host-message" class="message" role="status" aria-live="polite"></p>
     </section>
 
-    <section class="card" aria-label="网页自动确认">
+    <section class="card" aria-label="网页联动与自动确认">
       <div class="card-header">
         <div class="card-title">
-          <h2>Gemini 网页自动确认</h2>
+          <h2>Gemini 网页联动与自动确认</h2>
         </div>
-        <span id="consent-badge" class="badge" data-consent="off">已关闭</span>
+        <span id="consent-badge" class="badge" data-consent="off">手动确认</span>
       </div>
 
       <form id="consent-form" novalidate>
         <div class="field">
           <label class="field-label" for="connector">自定义连接的确切名称</label>
-          <input id="connector" class="input" type="text" placeholder="如 VCP（区分大小写）" autocomplete="off" spellcheck="false">
+          <input id="connector" class="input" type="text" placeholder="默认 VCP Gemini Bridge（区分大小写）" autocomplete="off" spellcheck="false">
         </div>
+
+        <label class="toggle-row" for="auto-mention">
+          <span class="toggle-label">新对话首句自动挂载 <code>@连接器</code>（免每次重输）</span>
+          <span class="switch">
+            <input id="auto-mention" type="checkbox" checked>
+            <span class="switch-track" aria-hidden="true"></span>
+          </span>
+        </label>
+
+        <label class="toggle-row" for="show-capsule">
+          <span class="toggle-label">在 Gemini 页面显示 VCP 快捷状态胶囊 (<code>Alt+V</code>)</span>
+          <span class="switch">
+            <input id="show-capsule" type="checkbox" checked>
+            <span class="switch-track" aria-hidden="true"></span>
+          </span>
+        </label>
 
         <label class="toggle-row" for="auto">
           <span class="toggle-label">自动点击「允许一次」（只读/记忆/工具查询）</span>
@@ -135,7 +152,7 @@
           </span>
         </label>
 
-        <p class="hint">仅当原生授权卡的来源名称和授权按钮完全匹配时自动点击。</p>
+        <p class="hint">仅当原生授权卡的来源名称和授权按钮完全匹配时自动点击；快捷胶囊支持一键注入 @ 连接器与拉起本机服务。</p>
         <button id="save-consent" class="btn btn-secondary btn-full" type="submit" disabled>保存网页设置</button>
         <p id="consent-message" class="message" role="status" aria-live="polite"></p>
       </form>

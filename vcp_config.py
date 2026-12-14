@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import threading
+import time
 from typing import Any
 from urllib.parse import urlparse
 
@@ -16,6 +18,28 @@ SECRET_NAME = "endpoint.key"
 KEY_FORMAT = re.compile(r"[0-9a-f]{64}")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]+$")
 DEFAULT_STATE_DIR_NAME = "VCPGeminiBridge"
+_CACHE_LOCK = threading.RLock()
+_AGENTS_CACHE: dict[tuple[str, str, str], tuple[float, tuple[int, int, int], dict[str, Any]]] = {}
+_PLUGINS_CACHE: dict[tuple[str, str], tuple[float, tuple[int, int], list[dict[str, Any]]]] = {}
+_PERSONA_CACHE: dict[tuple[str, int, int], str] = {}
+_CACHE_TTL_SECONDS = 8.0
+
+
+def _stat_mtime_ns(path: Path | None) -> int:
+    if path is None:
+        return 0
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def invalidate_config_caches() -> None:
+    """清空角色注册表、插件目录与清洗人设的内存热缓存。"""
+    with _CACHE_LOCK:
+        _AGENTS_CACHE.clear()
+        _PLUGINS_CACHE.clear()
+        _PERSONA_CACHE.clear()
 
 # 默认从 vcp-agent-studio 只读继承配置与 Agent 注册表（绝不写回或改动原插件目录）
 DEFAULT_STUDIO_SECRETS = Path.home() / ".vcp" / "vcp-studio-secrets.json"
@@ -144,6 +168,9 @@ def load_local_bridge_config(state_dir: Path | None = None) -> dict[str, Any]:
         "studioRoot": str(cfg.get("studioRoot", "") or "").strip(),
         "secretsFile": str(cfg.get("secretsFile", "") or "").strip(),
         "defaultUserName": str(cfg.get("defaultUserName", "") or "").strip(),
+        "autoStartService": bool(cfg.get("autoStartService", True)),
+        "autoKeepAlive": bool(cfg.get("autoKeepAlive", True)),
+        "windowsStartup": bool(cfg.get("windowsStartup", False)),
         "hasLocalMemoryToken": bool(str(cfg.get("memoryToken", "") or "").strip()),
         "hasLocalHumanToolToken": bool(str(cfg.get("humanToolToken", "") or "").strip()),
         "configPath": str(resolved / "config.json"),
@@ -192,6 +219,10 @@ def save_local_bridge_config(patch: dict[str, Any], state_dir: Path | None = Non
                 next_cfg[text_key] = val
             else:
                 next_cfg.pop(text_key, None)
+
+    for bool_key in ("autoStartService", "autoKeepAlive", "windowsStartup"):
+        if bool_key in patch and patch[bool_key] is not None:
+            next_cfg[bool_key] = bool(patch[bool_key])
 
     if patch.get("clearMemoryToken") is True:
         next_cfg.pop("memoryToken", None)
@@ -370,11 +401,34 @@ def list_available_diaries(settings: VcpSettings) -> list[str]:
     return sorted(names)
 
 
-def load_agents(settings: VcpSettings) -> dict[str, Any]:
-    """加载已配置 Agent 与 VCPToolBox/Agent/*.txt 发现的未导入 Agent。"""
+def load_agents(settings: VcpSettings, *, use_cache: bool = True) -> dict[str, Any]:
+    """加载已配置 Agent 与 VCPToolBox/Agent/*.txt 发现的未导入 Agent（带 mtime + TTL 热缓存）。"""
+    cache_key = (
+        str(settings.studio_root or ""),
+        str(settings.vcp_toolbox_root or ""),
+        settings.default_user_name,
+    )
+    reg_path = settings.studio_root / "agents" / "registry.json" if settings.studio_root else None
+    agent_dir = settings.vcp_toolbox_root / "Agent" if settings.vcp_toolbox_root else None
+    diary_dir = settings.vcp_toolbox_root / "dailynote" if settings.vcp_toolbox_root else None
+    sig = (_stat_mtime_ns(reg_path), _stat_mtime_ns(agent_dir), _stat_mtime_ns(diary_dir))
+    now = time.monotonic()
+
+    if use_cache:
+        with _CACHE_LOCK:
+            cached = _AGENTS_CACHE.get(cache_key)
+            if cached and cached[1] == sig and (now - cached[0]) < _CACHE_TTL_SECONDS:
+                data = cached[2]
+                return {
+                    "activeAgent": data["activeAgent"],
+                    "defaultUserName": data["defaultUserName"],
+                    "agents": list(data["agents"]),
+                    "agentsByName": dict(data["agentsByName"]),
+                }
+
     registry: dict[str, Any] = {}
-    if settings.studio_root:
-        registry = read_json_safe(settings.studio_root / "agents" / "registry.json", {}) or {}
+    if reg_path:
+        registry = read_json_safe(reg_path, {}) or {}
 
     configured_raw = registry.get("agents") if isinstance(registry.get("agents"), list) else []
     agents_by_name: dict[str, dict[str, Any]] = {}
@@ -384,34 +438,32 @@ def load_agents(settings: VcpSettings) -> dict[str, Any]:
             agents_by_name[name] = {**item, "name": name, "configured": True}
 
     all_diaries = set(list_available_diaries(settings))
-    if settings.vcp_toolbox_root:
-        agent_dir = settings.vcp_toolbox_root / "Agent"
-        if agent_dir.is_dir():
-            for txt_file in sorted(agent_dir.glob("*.txt")):
-                name = txt_file.stem
-                if not name or name.startswith(("Dream", "Tag")) or name in agents_by_name:
-                    continue
-                default_diaries = [
-                    d for d in (name, f"{name}的知识", "公共的知识", "公共的日常") if d in all_diaries
-                ]
-                agents_by_name[name] = {
-                    "id": name.lower(),
-                    "name": name,
-                    "title": "VCP Agent（来自 VCPToolBox/Agent）",
-                    "maid": name,
-                    "diaries": default_diaries,
-                    "oneRingEnabled": True,
-                    "autoOneRingSync": True,
-                    "passiveRecallEnabled": True,
-                    "passiveRecallK": 5,
-                    "autoDiaryEnabled": True,
-                    "oneRingReadLimit": 8,
-                    "defaultK": 5,
-                    "defaultAssociate": True,
-                    "nativeRagBridgeEnabled": False,
-                    "vcpSourceFile": str(txt_file),
-                    "configured": False,
-                }
+    if agent_dir and agent_dir.is_dir():
+        for txt_file in sorted(agent_dir.glob("*.txt")):
+            name = txt_file.stem
+            if not name or name.startswith(("Dream", "Tag")) or name in agents_by_name:
+                continue
+            default_diaries = [
+                d for d in (name, f"{name}的知识", "公共的知识", "公共的日常") if d in all_diaries
+            ]
+            agents_by_name[name] = {
+                "id": name.lower(),
+                "name": name,
+                "title": "VCP Agent（来自 VCPToolBox/Agent）",
+                "maid": name,
+                "diaries": default_diaries,
+                "oneRingEnabled": True,
+                "autoOneRingSync": True,
+                "passiveRecallEnabled": True,
+                "passiveRecallK": 5,
+                "autoDiaryEnabled": True,
+                "oneRingReadLimit": 8,
+                "defaultK": 5,
+                "defaultAssociate": True,
+                "nativeRagBridgeEnabled": False,
+                "vcpSourceFile": str(txt_file),
+                "configured": False,
+            }
 
     active_agent = str(registry.get("activeAgent", "") or "").strip()
     default_user_name = (
@@ -419,23 +471,43 @@ def load_agents(settings: VcpSettings) -> dict[str, Any]:
         if settings.default_user_name and settings.default_user_name != "User"
         else str(registry.get("defaultUserName", "") or "").strip() or settings.default_user_name or "User"
     )
-    return {
+    result = {
         "activeAgent": active_agent,
         "defaultUserName": default_user_name,
         "agents": list(agents_by_name.values()),
         "agentsByName": agents_by_name,
     }
+    if use_cache:
+        with _CACHE_LOCK:
+            if len(_AGENTS_CACHE) > 16:
+                _AGENTS_CACHE.clear()
+            _AGENTS_CACHE[cache_key] = (now, sig, result)
+    return {
+        "activeAgent": result["activeAgent"],
+        "defaultUserName": result["defaultUserName"],
+        "agents": list(result["agents"]),
+        "agentsByName": dict(result["agentsByName"]),
+    }
 
 
 def read_agent_persona(settings: VcpSettings, agent_entry: dict[str, Any]) -> str:
-    """优先读取 vcp-agent-studio 精修人设，不存在时回退读取并清洗 Agent/<name>.txt。"""
+    """优先读取 vcp-agent-studio 精修人设，不存在时回退读取并清洗 Agent/<name>.txt（带文件指纹缓存）。"""
     name = agent_entry["name"]
     if settings.studio_root and agent_entry.get("personaFile"):
         persona_path = settings.studio_root / "agents" / Path(str(agent_entry["personaFile"])).name
         if persona_path.is_file():
             try:
+                st = persona_path.stat()
+                pkey = (str(persona_path), st.st_mtime_ns, st.st_size)
+                with _CACHE_LOCK:
+                    if pkey in _PERSONA_CACHE:
+                        return _PERSONA_CACHE[pkey]
                 content = persona_path.read_text(encoding="utf-8").strip()
                 if content:
+                    with _CACHE_LOCK:
+                        if len(_PERSONA_CACHE) >= 64:
+                            _PERSONA_CACHE.clear()
+                        _PERSONA_CACHE[pkey] = content
                     return content
             except OSError:
                 pass
@@ -449,7 +521,17 @@ def read_agent_persona(settings: VcpSettings, agent_entry: dict[str, Any]) -> st
     for src in candidates:
         if src.is_file():
             try:
-                return clean_vcp_persona_text(name, src.read_text(encoding="utf-8")).strip()
+                st = src.stat()
+                pkey = (f"{name}:{src}", st.st_mtime_ns, st.st_size)
+                with _CACHE_LOCK:
+                    if pkey in _PERSONA_CACHE:
+                        return _PERSONA_CACHE[pkey]
+                cleaned = clean_vcp_persona_text(name, src.read_text(encoding="utf-8")).strip()
+                with _CACHE_LOCK:
+                    if len(_PERSONA_CACHE) >= 64:
+                        _PERSONA_CACHE.clear()
+                    _PERSONA_CACHE[pkey] = cleaned
+                return cleaned
             except OSError:
                 continue
     return ""
@@ -504,13 +586,25 @@ def _parse_plugin_manifest(folder: Path, *, origin: str) -> dict[str, Any] | Non
     }
 
 
-def scan_vcp_plugins(settings: VcpSettings) -> list[dict[str, Any]]:
-    """合并扫描 VCPToolBox/Plugin 与 VCPChat/VCPDistributedServer/Plugin 下已启用的插件清单。"""
+def scan_vcp_plugins(settings: VcpSettings, *, use_cache: bool = True) -> list[dict[str, Any]]:
+    """合并扫描 VCPToolBox/Plugin 与 VCPChat/VCPDistributedServer/Plugin 下已启用的插件清单（带 TTL 缓存）。"""
+    toolbox_plugin_dir = settings.vcp_toolbox_root / "Plugin" if settings.vcp_toolbox_root else None
+    chat_plugin_dir = settings.vcp_chat_root / "VCPDistributedServer" / "Plugin" if settings.vcp_chat_root else None
+    cache_key = (str(toolbox_plugin_dir or ""), str(chat_plugin_dir or ""))
+    sig = (_stat_mtime_ns(toolbox_plugin_dir), _stat_mtime_ns(chat_plugin_dir))
+    now = time.monotonic()
+
+    if use_cache:
+        with _CACHE_LOCK:
+            cached = _PLUGINS_CACHE.get(cache_key)
+            if cached and cached[1] == sig and (now - cached[0]) < _CACHE_TTL_SECONDS:
+                return list(cached[2])
+
     roots: list[tuple[Path, str]] = []
-    if settings.vcp_toolbox_root:
-        roots.append((settings.vcp_toolbox_root / "Plugin", "toolbox"))
-    if settings.vcp_chat_root:
-        roots.append((settings.vcp_chat_root / "VCPDistributedServer" / "Plugin", "distributed"))
+    if toolbox_plugin_dir:
+        roots.append((toolbox_plugin_dir, "toolbox"))
+    if chat_plugin_dir:
+        roots.append((chat_plugin_dir, "distributed"))
 
     plugins: list[dict[str, Any]] = []
     seen_names: set[str] = set()
@@ -528,4 +622,9 @@ def scan_vcp_plugins(settings: VcpSettings) -> list[dict[str, Any]]:
             plugins.append(entry)
 
     plugins.sort(key=lambda item: item["name"].lower())
-    return plugins
+    if use_cache:
+        with _CACHE_LOCK:
+            if len(_PLUGINS_CACHE) > 16:
+                _PLUGINS_CACHE.clear()
+            _PLUGINS_CACHE[cache_key] = (now, sig, plugins)
+    return list(plugins)

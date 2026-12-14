@@ -27,7 +27,7 @@ PROXY = f"http://127.0.0.1:{PORT}"
 SHUTDOWN_ROUTE = "/local/shutdown"
 STATUS_ROUTE = "/local/status"
 MAX_FRAME = 8192
-ACTIONS = {"status", "start", "stop", "copy_url", "funnel_on", "funnel_off"}
+ACTIONS = {"status", "start", "stop", "copy_url", "funnel_on", "funnel_off", "ensure_online"}
 HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net", re.ASCII)
 MOUNT_PATH_RE = re.compile(r"(?:/[a-z0-9_-]{1,32})*")
 CONFLICT = f"端口 {PORT} 已被本宿主无法验证的其他进程占用。"
@@ -360,7 +360,7 @@ def ts_hostname(exe):
     return None
 
 
-def handler_state_for_mount(config, authority, mount_path):
+def handler_state_for_mount(config, authority, mount_path, target_proxy=PROXY):
     """仅检查 443 端口下对应 mount_path（默认 /vcp）的 Handler，不干扰 '/' 的其他服务。"""
     handler_key = mount_path or "/"
     foreground = config.get("Foreground")
@@ -391,22 +391,18 @@ def handler_state_for_mount(config, authority, mount_path):
 
     if target_handler is None:
         return "off"
-    if target_handler == {"Proxy": PROXY} and tcp443 == {"HTTPS": True} and allow_funnel.get(authority) is True:
+    if target_handler == {"Proxy": target_proxy} and tcp443 == {"HTTPS": True} and allow_funnel.get(authority) is True:
         return "on"
     return "conflict"
 
 
-def funnel_config(exe, name, mount_path):
-    serve = ts_json(exe, "serve", "status")
+def funnel_config(exe, name, mount_path, target_proxy=PROXY):
     funnel = ts_json(exe, "funnel", "status")
     authority = f"{name}:443" if name else None
-    states = (
-        handler_state_for_mount(serve, authority, mount_path),
-        handler_state_for_mount(funnel, authority, mount_path),
-    )
-    if states == ("off", "off"):
+    state = handler_state_for_mount(funnel, authority, mount_path, target_proxy=target_proxy)
+    if state == "off":
         return False
-    if name and states == ("on", "on"):
+    if name and state == "on":
         return True
     raise HostError(FUNNEL_CONFLICT)
 
@@ -419,7 +415,7 @@ def start_server(request, exe):
         raise HostError("指定的 vcp-studio-secrets.json 文件不存在。")
 
     public = ts_hostname(exe) if exe else None
-    args = [PYTHON, "-E", "-s", "-B", SERVER, "--port", str(PORT), "--mount-path", mount_path or "/"]
+    args = [PYTHON, "-X", "utf8", "-E", "-s", "-B", SERVER, "--port", str(PORT), "--mount-path", mount_path or "/"]
     if public:
         args.extend(["--public-host", public])
     if secrets_path:
@@ -466,6 +462,53 @@ def read_endpoint_key(state_dir: Path) -> bytes:
         return load_or_create_endpoint_key(state_dir, create=False)
     except ConfigError as exc:
         raise HostError(str(exc)) from None
+
+
+def _signed_probe_port(port: int, state_dir: Path, route: str = STATUS_ROUTE):
+    try:
+        key = read_endpoint_key(state_dir)
+    except HostError:
+        return None
+    message = f"GET {route}".encode("ascii")
+    sig = hmac.digest(key, message, "sha256").hex()
+    connection = HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        connection.request("GET", route, headers={
+            "Host": f"127.0.0.1:{port}",
+            "X-Bridge-Proof": sig,
+        })
+        response = connection.getresponse()
+        body = response.read(65536)
+        reply_sig = response.getheader("X-Bridge-Proof", "").encode("ascii", errors="replace")
+        expected = hmac.digest(key, message + b"\n" + body, "sha256").hex().encode("ascii")
+        if response.status != 200 or not hmac.compare_digest(reply_sig, expected):
+            return None
+        return json.loads(body.decode("utf-8"))
+    except (OSError, HTTPException, ValueError):
+        return None
+    finally:
+        connection.close()
+
+
+def detect_desktop_managed_server():
+    """检查桌面控制中心配置的端口（默认 8770）是否已在本机运行有效 VCP MCP 服务。"""
+    sys.path.insert(0, str(PROJECT))
+    from vcp_config import default_state_dir, load_local_bridge_config
+
+    state_dir = default_state_dir()
+    cfg = load_local_bridge_config(state_dir)
+    port = int(cfg.get("port") or 8770)
+    if port == PORT:
+        return None
+    live = _signed_probe_port(port, state_dir)
+    if live and live.get("ok") is True:
+        return {
+            "port": port,
+            "mount_path": normalize_mount_path(cfg.get("mountPath") or "/vcp"),
+            "state": state_dir,
+            "vcp": live,
+        }
+    return None
 
 
 def local_control_request(server: Server, method: str, route: str):
@@ -625,6 +668,29 @@ def dispatch(request):
     with operation_lock(), running_server(stopping=action == "stop") as (server, handle):
         effective_mount = server.mount_path if server else normalize_mount_path(req_mount)
         if action == "status":
+            desktop = None if server else detect_desktop_managed_server()
+            if desktop:
+                d_port = desktop["port"]
+                d_mount = desktop["mount_path"]
+                ts_host = ts_hostname(exe) if exe else None
+                funnel_ok = False
+                msg = f"桌面控制中心托管服务（{d_port}）运行中。"
+                if exe:
+                    try:
+                        funnel_ok = funnel_config(exe, ts_host, d_mount, target_proxy=f"http://127.0.0.1:{d_port}")
+                    except HostError as err:
+                        msg = str(err)
+                return {
+                    "ok": True,
+                    "running": True,
+                    "desktopManaged": True,
+                    "activePort": d_port,
+                    "mount_path": d_mount or "/",
+                    "public_host": ts_host,
+                    "funnel": funnel_ok,
+                    "vcp": desktop["vcp"],
+                    "message": msg,
+                }
             if not exe:
                 return state_response(server, effective_mount, message="未检测到 Tailscale CLI。")
             try:
@@ -635,6 +701,49 @@ def dispatch(request):
                 )
             except HostError as error:
                 return state_response(server, effective_mount, message=str(error))
+        if action == "ensure_online":
+            desktop = None if server else detect_desktop_managed_server()
+            if desktop:
+                d_port = desktop["port"]
+                d_mount = desktop["mount_path"]
+                ts_host = ts_hostname(exe) if exe else None
+                funnel_ok = False
+                if exe:
+                    try:
+                        funnel_ok = funnel_config(exe, ts_host, d_mount, target_proxy=f"http://127.0.0.1:{d_port}")
+                    except HostError:
+                        funnel_ok = False
+                return {
+                    "ok": True,
+                    "running": True,
+                    "desktopManaged": True,
+                    "activePort": d_port,
+                    "mount_path": d_mount or "/",
+                    "public_host": ts_host,
+                    "funnel": funnel_ok,
+                    "vcp": desktop["vcp"],
+                    "message": (
+                        f"桌面控制中心服务（{d_port}）与 Funnel 已在线。"
+                        if funnel_ok
+                        else f"桌面控制中心服务（{d_port}）在线，请在桌面端开启 Funnel。"
+                    ),
+                }
+            target_server = server
+            target_handle = handle
+            if not target_server:
+                target_server = start_server(request, exe)
+            funnel_ok = False
+            msg = "VCP MCP 服务已启动并接通。"
+            if exe and target_server.public_host:
+                if target_handle is not None:
+                    funnel_ok = change_funnel(exe, target_server, target_handle, True, target_server.mount_path)
+                else:
+                    with running_server() as (fresh_srv, fresh_handle):
+                        if fresh_srv and fresh_handle:
+                            funnel_ok = change_funnel(exe, fresh_srv, fresh_handle, True, fresh_srv.mount_path)
+            else:
+                msg = "VCP MCP 服务已启动（尚未检测到 Tailscale 节点）。"
+            return state_response(target_server, target_server.mount_path, funnel=funnel_ok, message=msg)
         if action == "start":
             if not server:
                 started = start_server(request, exe)
@@ -652,6 +761,21 @@ def dispatch(request):
                     raise HostError(f"进程已退出，但端口 {PORT} 仍被占用，请刷新状态。")
             return state_response(None, effective_mount, message="VCP MCP 服务已停止。")
         if action == "copy_url":
+            desktop = None if server else detect_desktop_managed_server()
+            if desktop:
+                key = read_endpoint_key(desktop["state"])
+                ts_host = ts_hostname(exe) if exe else None
+                origin = f"https://{ts_host}" if ts_host else f"http://127.0.0.1:{desktop['port']}"
+                set_clipboard(f"{origin}{desktop['mount_path']}/mcp/{key.decode('ascii')}")
+                return {
+                    "ok": True,
+                    "running": True,
+                    "desktopManaged": True,
+                    "mount_path": desktop["mount_path"] or "/",
+                    "public_host": ts_host,
+                    "vcp": desktop["vcp"],
+                    "message": "连接地址已复制到剪贴板。",
+                }
             if not server:
                 raise HostError("请先启动 VCP MCP 服务再复制连接地址。")
             clipboard_server_url(server)

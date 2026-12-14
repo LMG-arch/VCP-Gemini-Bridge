@@ -87,7 +87,12 @@ def main(argv: list[str] | None = None) -> int:
         if instance is not None:
             instance.should_exit = True
 
-    app, _ = build_desktop_app(manager, ui_port=args.ui_port, shutdown_cb=request_shutdown)
+    app, _ = build_desktop_app(
+        manager,
+        ui_port=args.ui_port,
+        shutdown_cb=request_shutdown,
+        enable_watchdog=True,
+    )
 
     config = uvicorn.Config(
         app,

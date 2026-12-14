@@ -105,12 +105,18 @@ class VcpBridgeClient:
         loop = asyncio.get_running_loop()
         if self._http_client is None or self._http_client.is_closed or self._http_loop is not loop:
             self._http_client = httpx.AsyncClient(
-                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
                 follow_redirects=False,
                 transport=self._transport,
             )
             self._http_loop = loop
         return self._http_client
+
+    async def warmup(self) -> None:
+        """预热 Agent 注册表、插件清单与底层 HTTP 连接池，消除冷启动第一跳延迟。"""
+        self._get_http_client()
+        await asyncio.to_thread(load_agents, self.settings)
+        await asyncio.to_thread(scan_vcp_plugins, self.settings)
 
     async def aclose(self) -> None:
         """优雅释放持久 HTTP 连接池资源。"""
@@ -362,7 +368,12 @@ class VcpBridgeClient:
         persona_text = read_agent_persona(self.settings, agent)
         one_ring_data: Any = None
         one_ring_error: str | None = None
-        if include_onering and agent.get("oneRingEnabled", True) is not False:
+        memory_recall: Any = None
+        memory_error: str | None = None
+
+        async def _fetch_onering() -> tuple[Any, str | None]:
+            if not (include_onering and agent.get("oneRingEnabled", True) is not False):
+                return None, None
             limit = max(1, min(30, int(onering_limit or agent.get("oneRingReadLimit") or 8)))
             try:
                 raw = await self.call_human_tool(
@@ -371,17 +382,23 @@ class VcpBridgeClient:
                     timeout_seconds=6.0,
                     retry_on_read_error=True,
                 )
-                one_ring_data = unwrap_tool_payload(raw)
+                return unwrap_tool_payload(raw), None
             except VcpClientError as exc:
-                one_ring_error = str(exc)
+                return None, str(exc)
 
-        memory_recall: Any = None
-        memory_error: str | None = None
-        if str(query or "").strip():
+        async def _fetch_memory() -> tuple[Any, str | None]:
+            if not str(query or "").strip():
+                return None, None
             try:
-                memory_recall = await self.memory_search(query=query.strip(), agent_name=agent["name"])
+                res = await self.memory_search(query=query.strip(), agent_name=agent["name"])
+                return res, None
             except VcpClientError as exc:
-                memory_error = str(exc)
+                return None, str(exc)
+
+        (one_ring_data, one_ring_error), (memory_recall, memory_error) = await asyncio.gather(
+            _fetch_onering(),
+            _fetch_memory(),
+        )
 
         return {
             "agent": {

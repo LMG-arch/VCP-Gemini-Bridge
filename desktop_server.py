@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -9,12 +10,18 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
 import threading
 import time
 from typing import Any
+
+if sys.platform == "win32":
+    import winreg
+else:  # pragma: no cover
+    winreg = None  # type: ignore[assignment]
 
 import httpx
 from starlette.applications import Starlette
@@ -41,6 +48,10 @@ UI_DIR = PROJECT_ROOT / "desktop_ui"
 PYTHON_EXE = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
 SERVER_SCRIPT = PROJECT_ROOT / "server.py"
 DEFAULT_UI_PORT = 18771
+STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_VALUE_NAME = "VCPGeminiBridge"
+SAFE_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,96}$")
+TAILSCALE_CACHE_TTL_SECONDS = 6.0
 
 
 def _now_time() -> str:
@@ -72,6 +83,56 @@ def _format_display_time(raw: str | None, fallback: str = "") -> str:
         return fallback or text[:19]
 
 
+def _count_mcp_call_logs(state_dir: Path) -> int:
+    """快速统计本地 MCP 调用日志条数（不反序列化 JSON，保持低开销字节扫描）。"""
+    log_path = state_dir / mcp_server.CALL_LOG_FILE_NAME
+    try:
+        if not log_path.is_file() or log_path.is_symlink():
+            return 0
+        with log_path.open("rb") as fh:
+            return sum(chunk.count(b"\n") for chunk in iter(lambda: fh.read(65536), b""))
+    except OSError:
+        return 0
+
+
+def get_windows_startup_command() -> str:
+    """生成 HKCU Run 静默开机自启命令行（优先无黑框 pythonw.exe）。"""
+    pythonw = PROJECT_ROOT / ".venv" / "Scripts" / "pythonw.exe"
+    exe = pythonw if pythonw.is_file() else PYTHON_EXE
+    app_script = PROJECT_ROOT / "desktop_app.py"
+    return f'"{exe}" "{app_script}" --no-window'
+
+
+def inspect_windows_startup() -> bool:
+    """检查当前用户是否已启用 Windows 登录静默自启。"""
+    if winreg is None:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, STARTUP_VALUE_NAME)
+            return bool(str(val or "").strip())
+    except OSError:
+        return False
+
+
+def set_windows_startup(enabled: bool) -> bool:
+    """写入或移除 HKCU Run 开机自启项（免管理员权限）。"""
+    if winreg is None:
+        raise ConfigError("仅支持在 Windows 上设置开机自启。")
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_PATH) as key:
+            if enabled:
+                winreg.SetValueEx(key, STARTUP_VALUE_NAME, 0, winreg.REG_SZ, get_windows_startup_command())
+                return True
+            try:
+                winreg.DeleteValue(key, STARTUP_VALUE_NAME)
+            except FileNotFoundError:
+                pass
+            return False
+    except OSError as exc:
+        raise ConfigError(f"设置 Windows 开机自启失败：{exc}") from None
+
+
 def _read_mcp_call_logs(state_dir: Path, *, max_read: int = 400) -> list[dict[str, Any]]:
     """读取 server.py 写入的脱敏 Gemini MCP 调用审计记录（最新在后，内部再按时间戳统一排序）。"""
     log_path = state_dir / mcp_server.CALL_LOG_FILE_NAME
@@ -95,7 +156,7 @@ def _read_mcp_call_logs(state_dir: Path, *, max_read: int = 400) -> list[dict[st
     return entries
 
 
-def _normalize_tcr_record(rec: dict[str, Any]) -> dict[str, Any]:
+def _normalize_tcr_record(rec: dict[str, Any], *, detail_loaded: bool = False) -> dict[str, Any]:
     """将 VCPToolBox ToolCallRecordQuery 记录规范化为桌面控制中心统一日志条目。"""
     status_val = str(rec.get("status") or ("success" if rec.get("success") else "failure"))
     level = "success" if status_val == "success" else ("warn" if status_val == "running" else "error")
@@ -133,6 +194,7 @@ def _normalize_tcr_record(rec: dict[str, Any]) -> dict[str, Any]:
         "caller": caller,
         "durationMs": rec.get("durationMs"),
         "recordId": str(rec.get("id") or ""),
+        "detailLoaded": detail_loaded,
         "summary": " · ".join(summary_parts),
         "arguments": mcp_server.redact_log_value(args_val) if args_val is not None else None,
         "result": mcp_server.redact_log_value(return_val, max_str=3600) if return_val is not None else None,
@@ -237,14 +299,27 @@ def inspect_funnel_handler(
 class DesktopBridgeManager:
     """桌面控制中心核心管理器：负责 MCP 子进程、Tailscale、配置、剪贴板与日志。"""
 
-    def __init__(self, *, state_dir: Path | None = None, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        state_dir: Path | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        manage_startup_registry: bool = True,
+    ) -> None:
         self.state_dir = state_dir or default_state_dir()
         self._transport = transport
+        self._manage_startup_registry = manage_startup_registry
         self._lock = threading.RLock()
         self._proc: subprocess.Popen[str] | None = None
         self._proc_port: int | None = None
         self._proc_mount: str | None = None
         self._cached_client: VcpBridgeClient | None = None
+        self._local_http: httpx.AsyncClient | None = None
+        self._local_http_loop: asyncio.AbstractEventLoop | None = None
+        self._ts_cache: tuple[float, tuple[int, str], dict[str, Any]] | None = None
+        self._manual_stopped = False
+        self._manual_funnel_off = False
+        self._ensure_lock: asyncio.Lock | None = None
         self._logs: deque[dict[str, Any]] = deque(maxlen=300)
         self.log("info", "桌面控制设置中心已就绪。")
 
@@ -342,14 +417,14 @@ class DesktopBridgeManager:
                     status=norm_status,
                     search=clean_search,
                     limit=tcr_limit,
-                    detail=True,
+                    detail=False,
                 )
                 if isinstance(raw_tcr, dict) and isinstance(raw_tcr.get("records"), list):
                     tcr_total = int(raw_tcr.get("total") or len(raw_tcr["records"]))
                     for rec in raw_tcr["records"]:
                         if isinstance(rec, dict):
                             counts["tcr"] += 1
-                            entries.append(_normalize_tcr_record(rec))
+                            entries.append(_normalize_tcr_record(rec, detail_loaded=False))
                 elif isinstance(raw_tcr, dict) and raw_tcr.get("error"):
                     tcr_error = str(raw_tcr["error"])
             except (ConfigError, VcpClientError) as exc:
@@ -427,7 +502,23 @@ class DesktopBridgeManager:
         }
 
     def _current_config(self) -> dict[str, Any]:
-        return load_local_bridge_config(self.state_dir)
+        cfg = load_local_bridge_config(self.state_dir)
+        if self._manage_startup_registry and winreg is not None:
+            cfg["windowsStartup"] = inspect_windows_startup()
+        return cfg
+
+    def _get_local_http(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._local_http is None or self._local_http.is_closed or self._local_http_loop is not loop:
+            self._local_http = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=30.0),
+                follow_redirects=False,
+            )
+            self._local_http_loop = loop
+        return self._local_http
+
+    def _invalidate_ts_cache(self) -> None:
+        self._ts_cache = None
 
     def _build_vcp_client(self) -> VcpBridgeClient:
         settings = load_vcp_settings(state_dir=self.state_dir)
@@ -440,6 +531,11 @@ class DesktopBridgeManager:
         if self._cached_client is not None:
             await self._cached_client.aclose()
             self._cached_client = None
+        local_http = self._local_http
+        self._local_http = None
+        self._local_http_loop = None
+        if local_http is not None and not local_http.is_closed:
+            await local_http.aclose()
 
     def _ensure_key(self) -> bytes:
         return load_or_create_endpoint_key(self.state_dir, create=True)
@@ -458,12 +554,13 @@ class DesktopBridgeManager:
         sig = mcp_server.proof(key, message)
         url = f"http://127.0.0.1:{port}{route}"
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout), follow_redirects=False) as http:
-                res = await http.request(
-                    method,
-                    url,
-                    headers={"Host": f"127.0.0.1:{port}", "X-Bridge-Proof": sig},
-                )
+            http = self._get_local_http()
+            res = await http.request(
+                method,
+                url,
+                headers={"Host": f"127.0.0.1:{port}", "X-Bridge-Proof": sig},
+                timeout=httpx.Timeout(timeout),
+            )
         except httpx.HTTPError:
             return None
         if res.status_code != 200:
@@ -508,8 +605,14 @@ class DesktopBridgeManager:
             return True, live, source
         return False, None, ""
 
-    def inspect_tailscale(self, port: int, mount_path: str) -> dict[str, Any]:
-        """检查 Tailscale 在线状态与目标路径 Funnel 状态。"""
+    def inspect_tailscale(self, port: int, mount_path: str, *, force: bool = False) -> dict[str, Any]:
+        """检查 Tailscale 在线状态与目标路径 Funnel 状态（单次 funnel 查询 + 短缓存）。"""
+        norm_mount = mcp_server.normalize_mount_path(mount_path)
+        cache_key = (port, norm_mount)
+        now = time.monotonic()
+        if not force and self._ts_cache and self._ts_cache[1] == cache_key and (now - self._ts_cache[0]) < TAILSCALE_CACHE_TTL_SECONDS:
+            return dict(self._ts_cache[2])
+
         exe = _find_tailscale_exe()
         if not exe:
             return {"available": False, "hostname": None, "funnel": "unavailable", "message": "未检测到 Tailscale CLI", "otherHandlers": {}}
@@ -519,46 +622,54 @@ class DesktopBridgeManager:
 
         authority = f"{host}:443"
         proxy = f"http://127.0.0.1:{port}"
-        norm_mount = mcp_server.normalize_mount_path(mount_path)
         try:
-            serve_cfg = _ts_json(exe, "serve", "status")
             funnel_cfg = _ts_json(exe, "funnel", "status")
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
             return {"available": True, "hostname": host, "funnel": "unknown", "message": str(exc), "otherHandlers": {}}
 
-        s_info = inspect_funnel_handler(serve_cfg, authority, norm_mount, proxy)
         f_info = inspect_funnel_handler(funnel_cfg, authority, norm_mount, proxy)
-        other = s_info["otherHandlers"] or f_info["otherHandlers"]
-        if s_info["state"] == "on" and f_info["state"] == "on":
-            return {"available": True, "hostname": host, "funnel": "on", "proxy": proxy, "otherHandlers": other, "message": "Funnel 公网转发运行中"}
-        if s_info["state"] == "off" and f_info["state"] == "off":
-            return {"available": True, "hostname": host, "funnel": "off", "proxy": "", "otherHandlers": other, "message": "Funnel 未开启"}
-        conflict_proxy = f_info["proxy"] or s_info["proxy"]
-        if conflict_proxy == "http://127.0.0.1:18770":
-            conflict_msg = f"目标路径 {norm_mount or '/'} 当前由浏览器扩展托管服务（127.0.0.1:18770）占用"
+        other = f_info["otherHandlers"]
+        if f_info["state"] == "on":
+            result = {"available": True, "hostname": host, "funnel": "on", "proxy": proxy, "otherHandlers": other, "message": "Funnel 公网转发运行中"}
+        elif f_info["state"] == "off":
+            result = {"available": True, "hostname": host, "funnel": "off", "proxy": "", "otherHandlers": other, "message": "Funnel 未开启"}
         else:
-            conflict_msg = f"目标路径 {norm_mount or '/'} 已被其他目标占用（{conflict_proxy or '未知'}）"
-        return {
-            "available": True,
-            "hostname": host,
-            "funnel": "conflict",
-            "proxy": conflict_proxy,
-            "otherHandlers": other,
-            "message": conflict_msg,
-        }
+            conflict_proxy = f_info["proxy"]
+            if conflict_proxy == "http://127.0.0.1:18770":
+                conflict_msg = f"目标路径 {norm_mount or '/'} 当前由浏览器扩展托管服务（127.0.0.1:18770）占用"
+            else:
+                conflict_msg = f"目标路径 {norm_mount or '/'} 已被其他目标占用（{conflict_proxy or '未知'}）"
+            result = {
+                "available": True,
+                "hostname": host,
+                "funnel": "conflict",
+                "proxy": conflict_proxy,
+                "otherHandlers": other,
+                "message": conflict_msg,
+            }
+        self._ts_cache = (now, cache_key, result)
+        return dict(result)
 
-    async def get_full_state(self) -> dict[str, Any]:
+    async def get_full_state(self, *, force_ts: bool = False) -> dict[str, Any]:
         """组装总览页面所需的完整脱敏状态。"""
         cfg = self._current_config()
         port = cfg["port"]
         mount_path = mcp_server.normalize_mount_path(cfg["mountPath"])
         key = self._ensure_key()
 
-        running, live_status, source_desc = await self.inspect_service_running(port)
-        ext_running = False
-        if port != 18770:
-            ext_running, _, _ = await self.inspect_service_running(18770)
-        ts = await run_in_threadpool(self.inspect_tailscale, port, mount_path)
+        ext_coro = self.inspect_service_running(18770) if port != 18770 else None
+        if ext_coro is not None:
+            (running, live_status, source_desc), (ext_running, _, _), ts = await asyncio.gather(
+                self.inspect_service_running(port),
+                ext_coro,
+                run_in_threadpool(self.inspect_tailscale, port, mount_path, force=force_ts),
+            )
+        else:
+            (running, live_status, source_desc), ts = await asyncio.gather(
+                self.inspect_service_running(port),
+                run_in_threadpool(self.inspect_tailscale, port, mount_path, force=force_ts),
+            )
+            ext_running = False
 
         if live_status:
             vcp_info = live_status
@@ -583,10 +694,11 @@ class DesktopBridgeManager:
             "tailscale": ts,
             "vcp": vcp_info,
             "config": cfg,
-            "logsCount": len(self._logs) + len(_read_mcp_call_logs(self.state_dir, max_read=400)),
+            "logsCount": len(self._logs) + await run_in_threadpool(_count_mcp_call_logs, self.state_dir),
         }
 
     async def start_service(self) -> dict[str, Any]:
+        self._manual_stopped = False
         cfg = self._current_config()
         port = cfg["port"]
         mount_path = mcp_server.normalize_mount_path(cfg["mountPath"])
@@ -654,6 +766,7 @@ class DesktopBridgeManager:
         raise ConfigError("VCP MCP 启动等待超时，请查看运行日志。")
 
     async def stop_service(self) -> dict[str, Any]:
+        self._manual_stopped = True
         cfg = self._current_config()
         port = cfg["port"]
         stopped = await self._signed_local_request(port, "POST", mcp_server.SHUTDOWN_ROUTE, timeout=3.0)
@@ -688,6 +801,8 @@ class DesktopBridgeManager:
         return await self.start_service()
 
     async def set_funnel(self, enabled: bool) -> dict[str, Any]:
+        self._manual_funnel_off = not enabled
+        self._invalidate_ts_cache()
         cfg = self._current_config()
         port = cfg["port"]
         mount_path = mcp_server.normalize_mount_path(cfg["mountPath"])
@@ -712,7 +827,7 @@ class DesktopBridgeManager:
 
         self.log("info", f"执行 Tailscale 命令：{' '.join(args[1:])}")
         res = await run_in_threadpool(_run_silent, args, timeout=15.0)
-        after = await run_in_threadpool(self.inspect_tailscale, port, mount_path)
+        after = await run_in_threadpool(self.inspect_tailscale, port, mount_path, force=True)
         expected = "on" if enabled else "off"
         if after["funnel"] != expected:
             stderr_msg = res.stderr.decode("utf-8", errors="replace").strip()
@@ -721,6 +836,67 @@ class DesktopBridgeManager:
 
         self.log("success", f"Tailscale Funnel（{mount_path or '/'}）已{'开启' if enabled else '关闭'}。")
         return await self.get_full_state()
+
+    def _get_ensure_lock(self) -> asyncio.Lock:
+        if self._ensure_lock is None:
+            self._ensure_lock = asyncio.Lock()
+        return self._ensure_lock
+
+    async def ensure_bridge_online(self, *, source_tag: str = "一键接通") -> dict[str, Any]:
+        """自动确保 MCP 服务与 Tailscale Funnel 处于可用在线状态。"""
+        async with self._get_ensure_lock():
+            cfg = self._current_config()
+            port = cfg["port"]
+            mount_path = mcp_server.normalize_mount_path(cfg["mountPath"])
+            running, _, _ = await self.inspect_service_running(port)
+            if not running:
+                self.log("info", f"[{source_tag}] 正在自动拉起 VCP MCP 服务…")
+                await self.start_service()
+
+            ts_info = await run_in_threadpool(self.inspect_tailscale, port, mount_path, force=True)
+            if ts_info.get("hostname") and ts_info.get("funnel") == "off" and not self._manual_funnel_off:
+                self.log("info", f"[{source_tag}] 正在自动挂载 Tailscale Funnel（{mount_path or '/'}）…")
+                try:
+                    await self.set_funnel(True)
+                except ConfigError as exc:
+                    self.log("warn", f"[{source_tag}] 自动开启 Funnel 未完成：{exc}")
+            elif ts_info.get("funnel") == "conflict":
+                self.log("warn", f"[{source_tag}] {ts_info.get('message')}")
+            return await self.get_full_state(force_ts=True)
+
+    async def watchdog_loop(self, interval: float = 20.0) -> None:
+        """后台链路守护协程：检测服务或 Funnel 意外掉线时自动修复重连。"""
+        try:
+            cfg = self._current_config()
+            if cfg.get("autoStartService", True):
+                try:
+                    await self.ensure_bridge_online(source_tag="启动自连")
+                except (ConfigError, OSError) as exc:
+                    self.log("warn", f"[启动自连] 自动接通未完成：{exc}")
+            while True:
+                await asyncio.sleep(interval)
+                cfg = self._current_config()
+                if not cfg.get("autoKeepAlive", True) or self._manual_stopped:
+                    continue
+                port = cfg["port"]
+                mount_path = mcp_server.normalize_mount_path(cfg["mountPath"])
+                running, _, _ = await self.inspect_service_running(port)
+                if not running:
+                    try:
+                        await self.ensure_bridge_online(source_tag="守护重连")
+                    except (ConfigError, OSError) as exc:
+                        self.log("warn", f"[守护重连] 服务重连失败：{exc}")
+                    continue
+                if not self._manual_funnel_off:
+                    ts_info = await run_in_threadpool(self.inspect_tailscale, port, mount_path, force=True)
+                    if ts_info.get("hostname") and ts_info.get("funnel") == "off":
+                        try:
+                            await self.set_funnel(True)
+                            self.log("success", f"[守护重连] 已自动恢复 Tailscale Funnel（{mount_path or '/'}）。")
+                        except (ConfigError, OSError) as exc:
+                            self.log("warn", f"[守护重连] Funnel 恢复失败：{exc}")
+        except asyncio.CancelledError:
+            return
 
     async def copy_connection_url(self) -> dict[str, Any]:
         cfg = self._current_config()
@@ -756,9 +932,32 @@ class DesktopBridgeManager:
         return state
 
     async def save_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        self._invalidate_ts_cache()
         updated = save_local_bridge_config(patch, self.state_dir)
+        if "windowsStartup" in patch and patch["windowsStartup"] is not None:
+            want_startup = bool(patch["windowsStartup"])
+            if self._manage_startup_registry and winreg is not None:
+                actual = await run_in_threadpool(set_windows_startup, want_startup)
+                updated["windowsStartup"] = actual
+                self.log("success", f"已{'启用' if actual else '关闭'} Windows 开机静默自启。")
         self.log("success", f"已保存本地配置至 {updated['configPath']}（端口 {updated['port']}，挂载 {updated['mountPath']}）。")
-        return await self.get_full_state()
+        return await self.get_full_state(force_ts=True)
+
+    async def get_tcr_detail(self, record_id: str) -> dict[str, Any]:
+        """按需拉取单条 VCP TCR 调用的完整入参/返回值详情。"""
+        clean_id = str(record_id or "").strip()
+        if not SAFE_RECORD_ID_RE.fullmatch(clean_id):
+            raise ConfigError("无效的记录编号 recordId。")
+        client = self._build_vcp_client()
+        raw = await client.query_tool_call_records(record_id=clean_id, limit=1, detail=True)
+        rec = raw.get("record") if isinstance(raw, dict) and isinstance(raw.get("record"), dict) else None
+        if rec is None and isinstance(raw, dict) and isinstance(raw.get("records"), list) and raw["records"]:
+            first = raw["records"][0]
+            if isinstance(first, dict):
+                rec = first
+        if rec is None:
+            raise VcpClientError(f"未在 VCP 审计库中找到记录 {clean_id}。")
+        return {"ok": True, "item": _normalize_tcr_record(rec, detail_loaded=True)}
 
     async def list_agents(self) -> dict[str, Any]:
         return self._build_vcp_client().list_agents()
@@ -809,6 +1008,7 @@ def build_desktop_app(
     ui_port: int = DEFAULT_UI_PORT,
     session_token: str | None = None,
     shutdown_cb: Any = None,
+    enable_watchdog: bool = False,
 ) -> tuple[Starlette, str]:
     """构建带本地回环与 Session Token 校验的桌面端设置面板 ASGI 应用。"""
     token = session_token or secrets.token_hex(24)
@@ -882,7 +1082,8 @@ def build_desktop_app(
             return _json_ok({"ok": False, "error": f"操作失败（{type(exc).__name__}）。"}, status=500)
 
     async def api_state(request: Request) -> Response:
-        return await api_wrapper(request, lambda _req: manager.get_full_state())
+        force_ts = request.query_params.get("force", "").lower() in {"1", "true"}
+        return await api_wrapper(request, lambda _req: manager.get_full_state(force_ts=force_ts))
 
     async def api_service_start(request: Request) -> Response:
         return await api_wrapper(request, lambda _req: manager.start_service())
@@ -892,6 +1093,9 @@ def build_desktop_app(
 
     async def api_service_restart(request: Request) -> Response:
         return await api_wrapper(request, lambda _req: manager.restart_service())
+
+    async def api_service_ensure_online(request: Request) -> Response:
+        return await api_wrapper(request, lambda _req: manager.ensure_bridge_online(source_tag="手动接通"))
 
     async def api_funnel_on(request: Request) -> Response:
         return await api_wrapper(request, lambda _req: manager.set_funnel(True))
@@ -985,6 +1189,9 @@ def build_desktop_app(
             )
         return await api_wrapper(request, handle)
 
+    async def api_tcr_detail(request: Request) -> Response:
+        return await api_wrapper(request, lambda req: manager.get_tcr_detail(req.path_params["record_id"]))
+
     async def api_logs_clear(request: Request) -> Response:
         async def handle(req: Request) -> dict[str, Any]:
             body = await _read_json(req)
@@ -1007,6 +1214,7 @@ def build_desktop_app(
         Route("/api/service/start", api_service_start, methods=["POST"]),
         Route("/api/service/stop", api_service_stop, methods=["POST"]),
         Route("/api/service/restart", api_service_restart, methods=["POST"]),
+        Route("/api/service/ensure-online", api_service_ensure_online, methods=["POST"]),
         Route("/api/funnel/on", api_funnel_on, methods=["POST"]),
         Route("/api/funnel/off", api_funnel_off, methods=["POST"]),
         Route("/api/url/copy", api_url_copy, methods=["POST"]),
@@ -1021,13 +1229,23 @@ def build_desktop_app(
         Route("/api/tools/{tool_name:str}", api_tool_detail, methods=["GET"]),
         Route("/api/logs", api_logs, methods=["GET"]),
         Route("/api/call-logs", api_call_logs, methods=["GET"]),
+        Route("/api/tcr/{record_id:str}", api_tcr_detail, methods=["GET"]),
         Route("/api/logs/clear", api_logs_clear, methods=["POST"]),
     ]
     @asynccontextmanager
     async def desktop_lifespan(_app: Starlette):
+        watchdog_task: asyncio.Task[Any] | None = None
+        if enable_watchdog:
+            watchdog_task = asyncio.create_task(manager.watchdog_loop())
         try:
             yield
         finally:
+            if watchdog_task is not None:
+                watchdog_task.cancel()
+                try:
+                    await watchdog_task
+                except asyncio.CancelledError:
+                    pass
             await manager.aclose()
 
     return Starlette(routes=routes, lifespan=desktop_lifespan), token

@@ -24,6 +24,7 @@ from vcp_config import (  # noqa: E402
     ConfigError,
     VcpSettings,
     clean_vcp_persona_text,
+    invalidate_config_caches,
     is_endpoint_allowed,
     load_agents,
     load_local_bridge_config,
@@ -453,6 +454,11 @@ class NativeHostTests(unittest.TestCase):
         parsed = native_host.read_request(stream)
         self.assertEqual(parsed, {"action": "start", "mount_path": "/vcp"})
 
+        ensure_raw = json.dumps({"action": "ensure_online", "mount_path": "/vcp"}).encode("utf-8")
+        ensure_stream = io.BytesIO(struct.pack("<I", len(ensure_raw)) + ensure_raw)
+        ensure_parsed = native_host.read_request(ensure_stream)
+        self.assertEqual(ensure_parsed, {"action": "ensure_online", "mount_path": "/vcp"})
+
         bad_raw = b'{"action":"status","action":"stop"}'
         bad_stream = io.BytesIO(struct.pack("<I", len(bad_raw)) + bad_raw)
         with self.assertRaises(native_host.HostError):
@@ -475,6 +481,27 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
                 if body["name"] == "ProjectForge":
                     return httpx.Response(200, json={"status": "success", "workspaces": []})
                 if body["name"] == "ToolCallRecordQuery":
+                    if body["arguments"].get("id") == "tcr-999-test":
+                        return httpx.Response(200, json={
+                            "content": [{
+                                "type": "text",
+                                "text": json.dumps({
+                                    "status": "success",
+                                    "record": {
+                                        "id": "tcr-999-test",
+                                        "toolName": "SciCalculator",
+                                        "callerSignature": "DeepSeek",
+                                        "sourceNode": "human/tool",
+                                        "startedAt": "2026-12-14T21:20:00.000+08:00",
+                                        "durationMs": 12,
+                                        "status": "success",
+                                        "success": True,
+                                        "callContent": {"tool_name": "SciCalculator", "arguments": {"expression": "19"}},
+                                        "returnContent": {"answer": 19, "detail": "full"},
+                                    },
+                                }),
+                            }]
+                        })
                     return httpx.Response(200, json={
                         "content": [{
                             "type": "text",
@@ -512,6 +539,7 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
             }), encoding="utf-8")
             (toolbox / "Agent").mkdir(parents=True)
             (toolbox / "Agent" / "Nova.txt").write_text("我是Nova。", encoding="utf-8")
+            (toolbox / "dailynote" / "Nova").mkdir(parents=True)
 
             # 1. 本地配置保存与密钥轮换测试
             saved = save_local_bridge_config({
@@ -541,6 +569,7 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
             manager = desktop_server.DesktopBridgeManager(
                 state_dir=state_dir,
                 transport=httpx.MockTransport(backend_handler),
+                manage_startup_registry=False,
             )
             app, token = desktop_server.build_desktop_app(
                 manager,
@@ -632,15 +661,30 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tcr_only_res.status_code, 200)
                 self.assertEqual(len(tcr_only_res.json()["logs"]), 1)
                 self.assertEqual(tcr_only_res.json()["logs"][0]["toolName"], "SciCalculator")
+                self.assertFalse(tcr_only_res.json()["logs"][0]["detailLoaded"])
 
-                # 清除本地 token 覆写
+                # 按需拉取单条 TCR 完整详情
+                tcr_detail_res = await http.get("/api/tcr/tcr-999-test", headers=auth_headers)
+                self.assertEqual(tcr_detail_res.status_code, 200)
+                self.assertTrue(tcr_detail_res.json()["item"]["detailLoaded"])
+                self.assertEqual(tcr_detail_res.json()["item"]["result"]["detail"], "full")
+
+                # 清除本地 token 覆写并验证自启守护字段持久化
                 cfg_res = await http.post(
                     "/api/config",
                     headers=auth_headers,
-                    json={"clearMemoryToken": True, "mountPath": "/vcp"},
+                    json={
+                        "clearMemoryToken": True,
+                        "mountPath": "/vcp",
+                        "autoStartService": True,
+                        "autoKeepAlive": False,
+                    },
                 )
                 self.assertEqual(cfg_res.status_code, 200)
-                self.assertFalse(load_local_bridge_config(state_dir)["hasLocalMemoryToken"])
+                reloaded_cfg = load_local_bridge_config(state_dir)
+                self.assertFalse(reloaded_cfg["hasLocalMemoryToken"])
+                self.assertTrue(reloaded_cfg["autoStartService"])
+                self.assertFalse(reloaded_cfg["autoKeepAlive"])
 
                 # 控制中心安全退出接口
                 exit_res = await http.post("/api/console/exit", headers=auth_headers, json={"stopService": False})
@@ -664,6 +708,60 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(inspected["state"], "conflict")
             self.assertEqual(inspected["proxy"], "http://127.0.0.1:18770")
             self.assertEqual(inspected["otherHandlers"], {"/": "http://127.0.0.1:8765"})
+
+    async def test_config_cache_and_concurrent_activation(self) -> None:
+        invalidate_config_caches()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            toolbox = root / "toolbox"
+            (toolbox / "Plugin" / "ToolA").mkdir(parents=True)
+            (toolbox / "Plugin" / "ToolA" / "plugin-manifest.json").write_text(json.dumps({
+                "name": "ToolA",
+                "displayName": "ToolA",
+                "pluginType": "synchronous",
+                "capabilities": {"invocationCommands": [{"commandIdentifier": "Run"}]},
+            }), encoding="utf-8")
+            (toolbox / "Agent").mkdir(parents=True)
+            (toolbox / "Agent" / "Nova.txt").write_text("我是Nova。", encoding="utf-8")
+            (toolbox / "dailynote" / "Nova").mkdir(parents=True)
+
+            settings = VcpSettings(
+                vcp_url="http://127.0.0.1:6005",
+                human_tool_url="http://127.0.0.1:6007",
+                memory_token="mem-tk",
+                human_tool_token="ht-tk",
+                vcp_toolbox_root=toolbox,
+            )
+            first_plugins = scan_vcp_plugins(settings)
+            self.assertEqual([p["name"] for p in first_plugins], ["ToolA"])
+
+            # 未改变根目录 mtime 时命中热缓存；新增目录后清理缓存可见新插件
+            (toolbox / "Plugin" / "ToolB").mkdir(parents=True)
+            (toolbox / "Plugin" / "ToolB" / "plugin-manifest.json").write_text(json.dumps({
+                "name": "ToolB",
+                "displayName": "ToolB",
+                "pluginType": "synchronous",
+                "capabilities": {"invocationCommands": [{"commandIdentifier": "Run"}]},
+            }), encoding="utf-8")
+            invalidate_config_caches()
+            refreshed = scan_vcp_plugins(settings)
+            self.assertEqual([p["name"] for p in refreshed], ["ToolA", "ToolB"])
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/v1/memory/search":
+                    return httpx.Response(200, json={"results": [{"text": "记忆命中"}], "mode": "api"})
+                if request.url.path == "/v1/human/tool":
+                    return httpx.Response(200, json={"status": "success", "result": json.dumps({"messages": [{"id": 1, "content": "流水"}]})})
+                return httpx.Response(404)
+
+            client = VcpBridgeClient(settings, transport=httpx.MockTransport(handler))
+            try:
+                await client.warmup()
+                act = await client.activate_agent("Nova", include_onering=True, query="记忆测试")
+                self.assertEqual(act["oneRing"]["messages"][0]["content"], "流水")
+                self.assertEqual(act["memoryRecall"]["results"][0]["text"], "记忆命中")
+            finally:
+                await client.aclose()
 
 
 if __name__ == "__main__":

@@ -61,6 +61,7 @@
             <p class="panel-sub">管理本机 VCP Streamable HTTP MCP 服务、Tailscale Funnel 独立路径与 Gemini 接入地址。</p>
           </div>
           <div class="header-actions">
+            <button id="btn-ensure-online" class="btn btn-accent-outline" type="button">⚡ 一键接通全部</button>
             <button id="btn-copy-url-top" class="btn btn-primary" type="button">复制 Gemini 连接地址</button>
           </div>
         </header>
@@ -170,6 +171,15 @@
                 <input id="cfg-mount" type="text" value="/vcp" placeholder="/vcp" class="input mono">
                 <small>推荐保持 <code>/vcp</code>，与根路径 <code>/</code> 的文件服务和平共存。</small>
               </label>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <h3>链接增强与自启守护</h3>
+            <div class="form-grid">
+              <label class="check-row"><input id="cfg-auto-start" type="checkbox" checked> 控制中心启动时自动拉起 VCP MCP 与 Funnel</label>
+              <label class="check-row"><input id="cfg-auto-keepalive" type="checkbox" checked> 开启后台守护保活（意外断开时自动重连）</label>
+              <label class="check-row"><input id="cfg-win-startup" type="checkbox"> Windows 开机静默自启（登录系统即后台接通，无需手点）</label>
             </div>
           </div>
 

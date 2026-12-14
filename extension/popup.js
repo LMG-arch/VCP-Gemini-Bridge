@@ -2,6 +2,7 @@
 
 const browser = globalThis.browser ?? chrome;
 const hostName = "com.vcp_gemini_tailscale.mcp";
+const DEFAULT_CONNECTOR_NAME = "VCP Gemini Bridge";
 const successMessages = {
   status: "状态已刷新。",
   start: "VCP MCP 服务已启动。",
@@ -9,12 +10,15 @@ const successMessages = {
   copy_url: "连接地址已复制。",
   funnel_on: "Funnel 已开启。",
   funnel_off: "Funnel 已关闭。",
+  ensure_online: "已启动服务并尝试接通 Funnel。",
 };
 const actions = Object.keys(successMessages);
 const byId = (id) => document.getElementById(id);
 
 const mountInput = byId("mount-path");
 const connectorInput = byId("connector");
+const autoMentionInput = byId("auto-mention");
+const showCapsuleInput = byId("show-capsule");
 const autoInput = byId("auto");
 const autoAllInput = byId("auto-all");
 const saveButton = byId("save-consent");
@@ -46,7 +50,7 @@ function setPill(id, val) {
 }
 
 function setConsentBadge(enabled) {
-  consentBadge.textContent = enabled ? "已启用" : "已关闭";
+  consentBadge.textContent = enabled ? "自动授权开" : "手动确认";
   consentBadge.dataset.consent = enabled ? "on" : "off";
 }
 
@@ -73,7 +77,12 @@ async function requestHost(action, options = {}) {
 
 function showState(state) {
   serviceState = state || {};
-  byId("running").textContent = state.running === true ? "运行中" : state.running === false ? "已停止" : "未知";
+  const runningEl = byId("running");
+  if (state.running === true) {
+    runningEl.textContent = state.desktopManaged ? `运行中 (${state.activePort || 8770})` : "运行中";
+  } else {
+    runningEl.textContent = state.running === false ? "已停止" : "未知";
+  }
   runningCard.dataset.state = state.running === true ? "running" : state.running === false ? "stopped" : "unknown";
 
   byId("funnel").textContent = state.funnel === true ? "已开启" : state.funnel === false ? "已关闭" : "未知";
@@ -97,12 +106,17 @@ function showState(state) {
 }
 
 function updateControls() {
-  for (const action of actions) byId(action).disabled = busy;
+  for (const action of actions) {
+    const el = byId(action);
+    if (el) el.disabled = busy;
+  }
+  const desktopManaged = Boolean(serviceState.desktopManaged);
   byId("start").disabled ||= serviceState.running === true;
-  byId("stop").disabled ||= serviceState.running === false;
+  byId("stop").disabled ||= serviceState.running === false || desktopManaged;
   byId("copy_url").disabled ||= serviceState.running === false;
-  byId("funnel_on").disabled ||= serviceState.running === false || serviceState.funnel === true;
-  byId("funnel_off").disabled ||= serviceState.funnel === false;
+  byId("funnel_on").disabled ||= serviceState.running === false || serviceState.funnel === true || desktopManaged;
+  byId("funnel_off").disabled ||= serviceState.funnel === false || desktopManaged;
+  byId("ensure_online").disabled ||= serviceState.running === true && serviceState.funnel === true;
   mountInput.disabled = busy || serviceState.running === true;
 }
 
@@ -156,13 +170,17 @@ byId("consent-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (saveButton.disabled) return;
   const connector = connectorInput.value.trim();
-  if (autoInput.checked && !connector) {
-    setMessage(consentMessage, "启用前请输入连接的确切名称。", "error");
+  const autoMention = autoMentionInput.checked;
+  const showCapsule = showCapsuleInput.checked;
+  if ((autoInput.checked || autoMention || showCapsule) && !connector) {
+    setMessage(consentMessage, "启用自动挂载、快捷胶囊或自动确认前，请填写连接器名称。", "error");
     connectorInput.focus();
     return;
   }
   saveButton.disabled = true;
   connectorInput.disabled = true;
+  autoMentionInput.disabled = true;
+  showCapsuleInput.disabled = true;
   autoInput.disabled = true;
   autoAllInput.disabled = true;
   try {
@@ -172,15 +190,22 @@ byId("consent-form").addEventListener("submit", async (event) => {
         connector,
         autoAllTools: autoAllInput.checked,
       },
+      vcpBridgeEnhance: {
+        connector: connector || DEFAULT_CONNECTOR_NAME,
+        autoMention,
+        showCapsule,
+      },
     });
     connectorInput.value = connector;
     setConsentBadge(autoInput.checked);
-    setMessage(consentMessage, autoInput.checked ? "网页自动确认已启用。" : "网页自动确认已关闭。", "success");
+    setMessage(consentMessage, "网页联动与确认设置已保存并实时同步。", "success");
   } catch (error) {
     setMessage(consentMessage, `设置保存失败。${error.message}`, "error");
   } finally {
     saveButton.disabled = false;
     connectorInput.disabled = false;
+    autoMentionInput.disabled = false;
+    showCapsuleInput.disabled = false;
     autoInput.disabled = false;
     autoAllInput.disabled = false;
   }
@@ -188,18 +213,29 @@ byId("consent-form").addEventListener("submit", async (event) => {
 
 async function loadConsent() {
   connectorInput.disabled = true;
+  autoMentionInput.disabled = true;
+  showCapsuleInput.disabled = true;
   autoInput.disabled = true;
   autoAllInput.disabled = true;
   try {
-    const { vcpWebConsent } = await browser.storage.local.get("vcpWebConsent");
-    const connector = typeof vcpWebConsent?.connector === "string" ? vcpWebConsent.connector.trim() : "";
+    const { vcpWebConsent, vcpBridgeEnhance } = await browser.storage.local.get([
+      "vcpWebConsent",
+      "vcpBridgeEnhance",
+    ]);
+    const savedConnector = typeof vcpWebConsent?.connector === "string" ? vcpWebConsent.connector.trim() : "";
+    const enhanceConnector = typeof vcpBridgeEnhance?.connector === "string" ? vcpBridgeEnhance.connector.trim() : "";
+    const connector = savedConnector || enhanceConnector || DEFAULT_CONNECTOR_NAME;
     const enabled = Boolean(connector && vcpWebConsent?.enabled === true);
     connectorInput.value = connector;
+    autoMentionInput.checked = vcpBridgeEnhance?.autoMention !== false;
+    showCapsuleInput.checked = vcpBridgeEnhance?.showCapsule !== false;
     autoInput.checked = enabled;
     autoAllInput.checked = vcpWebConsent?.autoAllTools === true;
     setConsentBadge(enabled);
     saveButton.disabled = false;
     connectorInput.disabled = false;
+    autoMentionInput.disabled = false;
+    showCapsuleInput.disabled = false;
     autoInput.disabled = false;
     autoAllInput.disabled = false;
   } catch (error) {
