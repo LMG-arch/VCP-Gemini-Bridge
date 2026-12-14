@@ -1,0 +1,555 @@
+"""面向网页端 Gemini 与 Tailscale Funnel 的 VCP Streamable HTTP MCP 服务端。"""
+
+from __future__ import annotations
+
+import argparse
+from functools import wraps
+import hmac
+import logging
+import os
+from pathlib import Path
+import re
+import subprocess
+from typing import Annotated, Any
+
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
+from pydantic import Field
+from starlette.responses import JSONResponse, PlainTextResponse
+import uvicorn
+
+from vcp_client import VcpBridgeClient, VcpClientError, format_result_text
+from vcp_config import (
+    ConfigError,
+    default_state_dir,
+    load_or_create_endpoint_key,
+    load_vcp_settings,
+)
+
+
+SHUTDOWN_ROUTE = "/local/shutdown"
+STATUS_ROUTE = "/local/status"
+HOST_FORMAT = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net", re.ASCII)
+MOUNT_PATH_FORMAT = re.compile(r"(?:/[a-z0-9_-]{1,32})*")
+BODY_LIMIT = 2 * 1024 * 1024
+MAX_SAFE_DICT_CHARS = 48_000
+Limit = Annotated[int, Field(ge=1, le=100)]
+
+
+class ToolError(ValueError):
+    """可安全透传给 MCP 客户端的工具执行异常。"""
+
+
+def proof(key: bytes, payload: bytes) -> str:
+    """计算本地管理控制通道的 HMAC-SHA256 签名。"""
+    return hmac.digest(key, payload, "sha256").hex()
+
+
+def normalize_mount_path(raw: str | None) -> str:
+    """规范化挂载路径：'' 表示根挂载，'/vcp' 表示子路径挂载。"""
+    cleaned = "/" + str(raw or "").strip().strip("/")
+    if cleaned == "/":
+        return ""
+    lowered = cleaned.lower()
+    if not MOUNT_PATH_FORMAT.fullmatch(lowered):
+        raise ConfigError("--mount-path 仅支持字母、数字、下划线或连字符组成的前缀（例如 /vcp 或 /）。")
+    return lowered
+
+
+def build_public_url(host: str | None, port: int, mount_path: str, key: bytes) -> str:
+    """生成用于 Gemini 自定义应用的完整 Streamable HTTP MCP URL。"""
+    origin = f"https://{host}" if host else f"http://127.0.0.1:{port}"
+    return f"{origin}{mount_path}/mcp/{key.decode('ascii')}"
+
+
+class SecretEndpoint:
+    """外层 ASGI 安全网关：路径密钥鉴权、Host/Origin 校验与本地控制接口。"""
+
+    def __init__(
+        self,
+        app: Any,
+        key: bytes,
+        host: str | None,
+        port: int,
+        *,
+        mount_path: str = "",
+        client: VcpBridgeClient | None = None,
+        shutdown_cb: Any = None,
+    ) -> None:
+        self.app = app
+        self.key = key
+        self.mount_path = normalize_mount_path(mount_path)
+        self.base_mcp_path = b"/mcp/" + key
+        self.allowed_mcp_paths = {self.base_mcp_path}
+        if self.mount_path:
+            # Tailscale `--set-path` 默认剥离前缀，同时兼容保留前缀直连的场景
+            self.allowed_mcp_paths.add(self.mount_path.encode("ascii") + self.base_mcp_path)
+
+        local = f"127.0.0.1:{port}"
+        self.local = local.encode("ascii")
+        self.client = client
+        self.shutdown_cb = shutdown_cb
+        self.hosts = {self.local}
+        self.origins = {b"https://gemini.google.com", f"http://{local}".encode("ascii")}
+        if host:
+            self.hosts.update({host.encode("ascii"), f"{host}:443".encode("ascii")})
+            self.origins.add(f"https://{host}".encode("ascii"))
+
+    @staticmethod
+    async def reply(scope: dict[str, Any], receive: Any, send: Any, status: int, text: str) -> None:
+        response = PlainTextResponse(text, status_code=status, headers={"Cache-Control": "no-store"})
+        await response(scope, receive, send)
+
+    def _verify_local_control(self, scope: dict[str, Any], path: bytes, expected_method: str) -> bool:
+        headers = scope["headers"]
+        hosts = [value for name, value in headers if name == b"host"]
+        signatures = [value for name, value in headers if name == b"x-bridge-proof"]
+        message = scope["method"].encode("ascii") + b" " + path
+        return (
+            scope["method"] == expected_method
+            and hosts == [self.local]
+            and not scope["query_string"]
+            and not any(name == b"origin" for name, _ in headers)
+            and len(signatures) == 1
+            and hmac.compare_digest(signatures[0], proof(self.key, message).encode("ascii"))
+        )
+
+    async def handle_local_shutdown(self, scope: dict[str, Any], receive: Any, send: Any, path: bytes) -> None:
+        if self.shutdown_cb is None or not self._verify_local_control(scope, path, "POST"):
+            await self.reply(scope, receive, send, 404, "Not found.")
+            return
+        self.shutdown_cb()
+        response = JSONResponse({"ok": True, "status": "stopping"})
+        response.headers["Cache-Control"] = "no-store"
+        message = b"POST " + path + b"\n" + response.body
+        response.headers["X-Bridge-Proof"] = proof(self.key, message)
+        await response(scope, receive, send)
+
+    async def handle_local_status(self, scope: dict[str, Any], receive: Any, send: Any, path: bytes) -> None:
+        if self.client is None or not self._verify_local_control(scope, path, "GET"):
+            await self.reply(scope, receive, send, 404, "Not found.")
+            return
+        status_payload = await self.client.probe_health()
+        response = JSONResponse({"ok": True, **status_payload})
+        response.headers["Cache-Control"] = "no-store"
+        message = b"GET " + path + b"\n" + response.body
+        response.headers["X-Bridge-Proof"] = proof(self.key, message)
+        await response(scope, receive, send)
+
+    def _is_valid_mcp_path(self, path: bytes) -> bool:
+        matched = False
+        for candidate in self.allowed_mcp_paths:
+            if hmac.compare_digest(path, candidate):
+                matched = True
+        return matched
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("raw_path") or scope.get("path", "").encode("utf-8")
+        if path == SHUTDOWN_ROUTE.encode("ascii"):
+            await self.handle_local_shutdown(scope, receive, send, path)
+            return
+        if path == STATUS_ROUTE.encode("ascii"):
+            await self.handle_local_status(scope, receive, send, path)
+            return
+
+        if not self._is_valid_mcp_path(path) or scope.get("query_string"):
+            await self.reply(scope, receive, send, 404, "Not found.")
+            return
+
+        hosts = [value.lower() for name, value in scope["headers"] if name == b"host"]
+        origins = [value for name, value in scope["headers"] if name == b"origin"]
+        if len(hosts) != 1 or hosts[0] not in self.hosts:
+            await self.reply(scope, receive, send, 421, "Invalid Host.")
+            return
+        if origins and (len(origins) != 1 or origins[0] not in self.origins):
+            await self.reply(scope, receive, send, 403, "Invalid Origin.")
+            return
+
+        clean_scope = {**scope, "path": "/mcp", "raw_path": b"/mcp"}
+        if scope["method"] == "POST":
+            body = bytearray()
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
+                body.extend(message.get("body", b""))
+                if len(body) > BODY_LIMIT:
+                    await self.reply(clean_scope, receive, send, 413, "Request body too large.")
+                    return
+                if not message.get("more_body", False):
+                    break
+            original_receive = receive
+
+            async def replay() -> dict[str, Any]:
+                nonlocal body
+                if body is None:
+                    return await original_receive()
+                msg = {"type": "http.request", "body": bytes(body), "more_body": False}
+                body = None
+                return msg
+
+            receive = replay
+
+        async def no_store(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                message = {**message, "headers": [*message["headers"], (b"cache-control", b"no-store")]}
+            await send(message)
+
+        await self.app(clean_scope, receive, no_store)
+
+
+def build_app(
+    client: VcpBridgeClient,
+    key: bytes,
+    host: str | None,
+    port: int,
+    *,
+    mount_path: str = "/vcp",
+    shutdown_cb: Any = None,
+) -> SecretEndpoint:
+    """构建带 13 个 VCP MCP 工具的 Streamable HTTP 应用。"""
+    mcp = FastMCP(
+        "VCP Gemini Bridge",
+        instructions=(
+            "你已连接到用户的本机 VCPToolBox 生态。"
+            "若要化身或加载特定 VCP 角色（人设 + OneRing 跨端流水），请调用 vcp_activate_agent；"
+            "长期日记检索用 vcp_memory_search / vcp_diary_search，写日记用 vcp_diary_write；"
+            "V工程协同用 vcp_projectforge；调用任意 VCP 插件前可先用 vcp_list_tools / vcp_get_tool_detail 查参数，再用 vcp_call_tool 执行。"
+        ),
+        stateless_http=True,
+        json_response=True,
+        streamable_http_path="/mcp",
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[f"127.0.0.1:{port}", *([host, f"{host}:443"] if host else [])],
+            allowed_origins=[
+                "https://gemini.google.com",
+                f"http://127.0.0.1:{port}",
+                *([f"https://{host}"] if host else []),
+            ],
+        ),
+    )
+
+    def vcp_tool(*, read_only: bool, open_world: bool = False):
+        def register(function):
+            @wraps(function)
+            async def run(*args, **kwargs):
+                try:
+                    return await function(*args, **kwargs)
+                except (ToolError, VcpClientError, ConfigError) as exc:
+                    raise ToolError(str(exc)) from None
+                except Exception as exc:
+                    raise ToolError(f"VCP 工具执行异常（{type(exc).__name__}）。") from None
+
+            mcp.add_tool(
+                run,
+                annotations=ToolAnnotations(
+                    readOnlyHint=read_only,
+                    destructiveHint=not read_only,
+                    openWorldHint=open_world,
+                ),
+            )
+            return run
+
+        return register
+
+    @vcp_tool(read_only=True)
+    async def vcp_get_status() -> dict[str, Any]:
+        """探测本机 VCP 服务（主服、HumanTool、AntigravityBridge、ProjectForge）连通状态与插件规模。"""
+        return await client.probe_health()
+
+    @vcp_tool(read_only=True)
+    async def vcp_list_agents() -> dict[str, Any]:
+        """列出所有可用的 VCP Agent 角色、头衔、署名、绑定日记本及记忆/OneRing 开关。"""
+        return client.list_agents()
+
+    @vcp_tool(read_only=True)
+    async def vcp_activate_agent(
+        agent_name: str,
+        include_onering: bool = True,
+        onering_limit: int = 8,
+        query: str = "",
+    ) -> dict[str, Any]:
+        """加载指定 VCP Agent 的人设铁律、OneRing 跨端近期流水，以及可选的初始记忆召回。"""
+        return await client.activate_agent(
+            agent_name=agent_name,
+            include_onering=include_onering,
+            onering_limit=onering_limit,
+            query=query,
+        )
+
+    @vcp_tool(read_only=True)
+    async def vcp_memory_search(
+        query: str,
+        agent_name: str = "",
+        diaries: list[str] = Field(default_factory=list),
+        k: int = 0,
+        associate_mode: str = "auto",
+        core_tags: list[str] = Field(default_factory=list),
+        meta_thinking_mode: str = "auto",
+        meta_thinking_pool: str = "",
+        mode: str = "auto",
+        max_chars: int = 9000,
+    ) -> dict[str, Any]:
+        """检索 VCP 长期日记记忆（RiverMemo / 原生 RAG 管线）。mode 可选 auto、native 或 api；associate_mode / meta_thinking_mode 可选 auto、on 或 off。"""
+        assoc_flag = None if associate_mode == "auto" else (associate_mode == "on")
+        if meta_thinking_mode == "auto":
+            meta_opt: bool | dict[str, Any] | None = None
+        elif meta_thinking_mode == "off":
+            meta_opt = False
+        else:
+            pool_name = meta_thinking_pool.strip()
+            meta_opt = {"pool": pool_name} if pool_name else True
+
+        return await client.memory_search(
+            query=query,
+            agent_name=agent_name or None,
+            diaries=diaries or None,
+            k=k if k > 0 else None,
+            associate=assoc_flag,
+            core_tags=core_tags or None,
+            meta_thinking=meta_opt,
+            mode=mode or "auto",
+            max_chars=max_chars,
+        )
+
+    @vcp_tool(read_only=False)
+    async def vcp_diary_write(
+        agent_name: str,
+        mode: str = "create",
+        folder: str = "",
+        title: str = "",
+        content: str = "",
+        tags: list[str] = Field(default_factory=list),
+        target: str = "",
+        replace: str = "",
+        date: str = "",
+    ) -> dict[str, Any]:
+        """创建或更新 VCP 长期日记（DailyNote）。create 需提供 content 与 tags；update 需提供至少 15 字符的唯一 target 与 replace。"""
+        result = await client.diary_write(
+            agent_name=agent_name,
+            mode=mode,
+            folder=folder,
+            title=title,
+            content=content,
+            tags=tags,
+            target=target,
+            replace=replace,
+            date=date,
+        )
+        return result if isinstance(result, dict) else {"result": format_result_text(result)}
+
+    @vcp_tool(read_only=True)
+    async def vcp_diary_search(
+        query: str = "",
+        mode: str = "bm25",
+        folder: str = "",
+        root_path: str = "dailynote",
+        bm25_limit: int = 10,
+        bm25_search_mode: str = "body",
+        is_regex: bool = False,
+        context_lines: int = 2,
+        max_results: int = 30,
+        start_date: str = "",
+        end_date: str = "",
+    ) -> dict[str, Any]:
+        """使用 DailyNoteSearcher 快速检索日记/冷知识库（mode=bm25 或 text），或使用 mode=list 列出日记文件。"""
+        result = await client.diary_search(
+            mode=mode,
+            query=query,
+            folder=folder,
+            root_path=root_path,
+            bm25_limit=bm25_limit,
+            bm25_search_mode=bm25_search_mode,
+            is_regex=is_regex,
+            context_lines=context_lines,
+            max_results=max_results,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        return result if isinstance(result, dict) else {"result": format_result_text(result)}
+
+    @vcp_tool(read_only=True)
+    async def vcp_onering_read(agent_name: str = "", limit: Limit = 10) -> dict[str, Any]:
+        """读取指定 Agent 的 OneRingMemo 短期摘要及最近跨端消息流水（来自 VCPChat / 企微 / Antigravity / GeminiWeb）。"""
+        result = await client.onering_read(agent_name=agent_name, limit=limit)
+        return result if isinstance(result, dict) else {"result": format_result_text(result)}
+
+    @vcp_tool(read_only=False)
+    async def vcp_onering_sync(
+        agent_name: str = "",
+        user_text: str = "",
+        assistant_text: str = "",
+        sender_name: str = "",
+        frontend_source: str = "GeminiWeb",
+    ) -> dict[str, Any]:
+        """将网页端 Gemini 中的精炼对话结论同步回 OneRing，供 VCPChat 与 Antigravity 实时共享。"""
+        result = await client.onering_sync(
+            agent_name=agent_name,
+            user_text=user_text,
+            assistant_text=assistant_text,
+            sender_name=sender_name,
+            frontend_source=frontend_source,
+        )
+        return result if isinstance(result, dict) else {"result": format_result_text(result)}
+
+    @vcp_tool(read_only=False)
+    async def vcp_projectforge(
+        command: str,
+        agent_name: str = "",
+        params: dict[str, Any] = Field(default_factory=dict),
+    ) -> dict[str, Any]:
+        """调用 VCPChat 同库 ProjectForge（V工程），支持工程列表、代码大纲、符号定位、快照编辑、回滚等命令。"""
+        result = await client.projectforge(command=command, agent_name=agent_name, params=params)
+        return result if isinstance(result, dict) else {"result": format_result_text(result)}
+
+    @vcp_tool(read_only=True)
+    async def vcp_list_tools(
+        keyword: str = "",
+        plugin_type: str = "all",
+        include_non_callable: bool = False,
+    ) -> dict[str, Any]:
+        """列出本地已启用的 VCP 插件工具目录，支持按名称/功能关键词或 plugin_type（synchronous/asynchronous/hybridservice）筛选。"""
+        return client.list_tools(
+            keyword=keyword,
+            plugin_type=plugin_type,
+            include_non_callable=include_non_callable,
+        )
+
+    @vcp_tool(read_only=True)
+    async def vcp_get_tool_detail(tool_name: str) -> dict[str, Any]:
+        """获取指定 VCP 插件的详细命令列表、参数字段说明及调用示例。"""
+        return client.get_tool_detail(tool_name)
+
+    @vcp_tool(read_only=False, open_world=True)
+    async def vcp_call_tool(
+        tool_name: str,
+        arguments: dict[str, Any] = Field(default_factory=dict),
+    ) -> dict[str, Any]:
+        """通过 HumanTool 直接执行任意已启用的 VCP 插件（如 SciCalculator、AnySearch、UrlFetch、FileOperator、PowerShellExecutor 等）。"""
+        result = await client.call_human_tool(tool_name, arguments, timeout_seconds=115.0)
+        if isinstance(result, dict):
+            serialized = format_result_text(result)
+            if len(serialized) < MAX_SAFE_DICT_CHARS:
+                return result
+            return {"summary": serialized}
+        return {"result": format_result_text(result)}
+
+    @vcp_tool(read_only=True)
+    async def vcp_tool_call_records(
+        record_id: str = "",
+        tool_name: str = "",
+        caller: str = "",
+        status: str = "all",
+        search: str = "",
+        limit: Limit = 20,
+        detail: bool = False,
+    ) -> dict[str, Any]:
+        """查询 VCP 工具调用审计记录，支持按 tcr-... 记录号查看详情或按工具名、调用者、状态筛选列表。"""
+        result = await client.query_tool_call_records(
+            record_id=record_id,
+            tool_name=tool_name,
+            caller=caller,
+            status=status,
+            search=search,
+            limit=limit,
+            detail=detail,
+        )
+        return result if isinstance(result, dict) else {"result": format_result_text(result)}
+
+    return SecretEndpoint(
+        mcp.streamable_http_app(),
+        key,
+        host,
+        port,
+        mount_path=mount_path,
+        client=client,
+        shutdown_cb=shutdown_cb,
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="VCP-Gemini-Bridge Streamable HTTP MCP 服务端")
+    parser.add_argument("--port", type=int, default=8770, help="本机回环监听端口（默认 8770）")
+    parser.add_argument("--public-host", type=str.lower, help="Tailscale HTTPS 主机名（不含协议和端口）")
+    parser.add_argument("--mount-path", type=str, default="/vcp", help="Tailscale 挂载子路径前缀（默认 /vcp，设为 / 则独占根路径）")
+    parser.add_argument("--state-dir", type=Path, help="私有状态目录（默认 %%LOCALAPPDATA%%\\VCPGeminiBridge）")
+    parser.add_argument("--secrets-file", type=Path, help="覆盖 vcp-studio-secrets.json 路径")
+    parser.add_argument("--studio-root", type=Path, help="覆盖 vcp-agent-studio 目录路径")
+    parser.add_argument("--copy-url", action="store_true", help="复制完整连接地址到剪贴板并退出")
+    args = parser.parse_args(argv)
+    if not 1 <= args.port <= 65535:
+        parser.error("--port 必须在 1 到 65535 之间")
+    if args.public_host and (len(args.public_host) > 253 or not HOST_FORMAT.fullmatch(args.public_host)):
+        parser.error("--public-host 必须是以 .ts.net 结尾的 Tailscale 主机名")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    logging.disable(logging.CRITICAL)
+    try:
+        mount_path = normalize_mount_path(args.mount_path)
+        state = args.state_dir or default_state_dir()
+        key = load_or_create_endpoint_key(state, create=True)
+        if args.copy_url:
+            url = build_public_url(args.public_host, args.port, mount_path, key)
+            clip = Path(os.environ["SystemRoot"]) / "System32" / "clip.exe"
+            subprocess.run([str(clip)], input=url.encode("ascii"), check=True)
+            print("连接地址已复制到 Windows 剪贴板。")
+            return 0
+
+        settings = load_vcp_settings(
+            state_dir=state,
+            secrets_file=args.secrets_file,
+            studio_root=args.studio_root,
+        )
+        client = VcpBridgeClient(settings)
+        server_ref: dict[str, uvicorn.Server] = {}
+
+        def request_shutdown() -> None:
+            instance = server_ref.get("server")
+            if instance is not None:
+                instance.should_exit = True
+
+        app = build_app(
+            client,
+            key,
+            args.public_host,
+            args.port,
+            mount_path=mount_path,
+            shutdown_cb=request_shutdown,
+        )
+        print(f"VCP MCP 正在监听本机回环端口 {args.port}（挂载路径：{mount_path or '/'}）。", flush=True)
+        config = uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=args.port,
+            access_log=False,
+            log_config=None,
+            proxy_headers=False,
+            ws="none",
+            limit_concurrency=32,
+        )
+        server = uvicorn.Server(config)
+        server_ref["server"] = server
+        server.run()
+    except ConfigError as error:
+        print(f"启动配置错误：{error}", flush=True)
+        return 1
+    except (OSError, KeyError, subprocess.SubprocessError) as error:
+        print(f"启动失败：{error}", flush=True)
+        return 1
+    except SystemExit:
+        print("VCP MCP 启动失败，请检查端口是否被占用。", flush=True)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

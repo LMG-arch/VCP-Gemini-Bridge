@@ -1,0 +1,13 @@
+.venv/
+.desktop-profile/
+__pycache__/
+*.pyc
+.pytest_cache/
+native/*.json
+native/host.exe
+.env
+*.local.json
+*.key
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VCP Gemini Bridge</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <defs>
+              <clipPath id="brand-clip"><rect width="32" height="32" rx="8"/></clipPath>
+              <linearGradient id="vcp-bg" x1="0" y1="0" x2="0" y2="32" gradientUnits="userSpaceOnUse">
+                <stop offset="0" stop-color="#3d248c"/>
+                <stop offset="1" stop-color="#5b38c7"/>
+              </linearGradient>
+              <linearGradient id="gm-bg" x1="16" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+                <stop offset="0" stop-color="#0f8ceb"/>
+                <stop offset="1" stop-color="#406bf5"/>
+              </linearGradient>
+            </defs>
+            <g clip-path="url(#brand-clip)">
+              <rect x="0" y="0" width="16" height="32" fill="url(#vcp-bg)"/>
+              <rect x="16" y="0" width="16" height="32" fill="url(#gm-bg)"/>
+              <line x1="16" y1="0" x2="16" y2="32" stroke="#ffffff" stroke-opacity="0.28" stroke-width="0.8"/>
+              <path d="M5 11.5L8.6 20.5L12.2 11.5" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M23.6 10.2C23.9 13.7 25.7 15.6 29.2 16C25.7 16.4 23.9 18.3 23.6 21.8C23.3 18.3 21.5 16.4 18 16C21.5 15.6 23.3 13.7 23.6 10.2Z" fill="#ffffff"/>
+            </g>
+            <rect x="0.4" y="0.4" width="31.2" height="31.2" rx="7.6" stroke="#ffffff" stroke-opacity="0.2" stroke-width="0.8"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>VCP Gemini Bridge</h1>
+          <p class="subtitle">VCPToolBox ↔ 网页端 Gemini MCP 桥接</p>
+        </div>
+      </div>
+      <button id="status" class="icon-btn" type="button" title="刷新状态" aria-label="刷新状态">
+        <svg class="icon-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+          <polyline points="21 3 21 9 15 9"/>
+        </svg>
+      </button>
+    </header>
+
+    <section class="card status-card" aria-label="运行状态" aria-live="polite">
+      <div class="status-grid">
+        <div id="running-card" class="status-tile" data-state="unknown">
+          <span class="status-label">MCP 桥接服务</span>
+          <span class="status-value">
+            <span class="dot" aria-hidden="true"></span>
+            <span id="running">未知</span>
+          </span>
+        </div>
+        <div id="funnel-card" class="status-tile" data-state="unknown">
+          <span class="status-label">Funnel 公网</span>
+          <span class="status-value">
+            <span class="dot" aria-hidden="true"></span>
+            <span id="funnel">未知</span>
+          </span>
+        </div>
+      </div>
+
+      <dl class="meta-list">
+        <div class="meta-row">
+          <dt>挂载路径</dt>
+          <dd id="active-mount" class="mono">/vcp</dd>
+        </div>
+        <div class="meta-row">
+          <dt>默认角色 / 规模</dt>
+          <dd id="vcp-scale">未知</dd>
+        </div>
+      </dl>
+
+      <div class="health-pills" id="health-pills">
+        <span class="pill" id="pill-memory" data-ok="unknown">记忆 API</span>
+        <span class="pill" id="pill-humantool" data-ok="unknown">HumanTool</span>
+        <span class="pill" id="pill-bridge" data-ok="unknown">OneRing/RAG桥</span>
+        <span class="pill" id="pill-pf" data-ok="unknown">ProjectForge</span>
+      </div>
+    </section>
+
+    <section class="card" aria-label="服务控制">
+      <form id="service-form" novalidate>
+        <div class="field">
+          <label class="field-label" for="mount-path">Tailscale 挂载子路径</label>
+          <input id="mount-path" class="input mono" type="text" value="/vcp" placeholder="/vcp（留 / 则占用根路径）" spellcheck="false" autocomplete="off">
+        </div>
+        <p class="hint">保持 <code>/vcp</code> 可与既有 8765 文件桥接服务（/）和平共存。</p>
+
+        <div class="actions">
+          <button id="start" class="btn btn-primary" type="submit">启动服务</button>
+          <button id="stop" class="btn btn-danger" type="button">停止服务</button>
+          <button id="funnel_on" class="btn btn-secondary" type="button">开启 Funnel</button>
+          <button id="funnel_off" class="btn btn-secondary" type="button">关闭 Funnel</button>
+          <button id="copy_url" class="btn btn-accent-outline btn-full" type="button">
+            <span id="copy-url-label">复制 Gemini 连接地址</span>
+          </button>
+        </div>
+      </form>
+      <p id="host-message" class="message" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="card" aria-label="网页自动确认">
+      <div class="card-header">
+        <div class="card-title">
+          <h2>Gemini 网页自动确认</h2>
+        </div>
+        <span id="consent-badge" class="badge" data-consent="off">已关闭</span>
+      </div>
+
+      <form id="consent-form" novalidate>
+        <div class="field">
+          <label class="field-label" for="connector">自定义连接的确切名称</label>
+          <input id="connector" class="input" type="text" placeholder="如 VCP（区分大小写）" autocomplete="off" spellcheck="false">
+        </div>
+
+        <label class="toggle-row" for="auto">
+          <span class="toggle-label">自动点击「允许一次」（只读/记忆/工具查询）</span>
+          <span class="switch">
+            <input id="auto" type="checkbox">
+            <span class="switch-track" aria-hidden="true"></span>
+          </span>
+        </label>
+
+        <label class="toggle-row toggle-write" for="auto-all">
+          <span class="toggle-label">同时自动确认写入与通用调用（含 vcp_call_tool）</span>
+          <span class="switch">
+            <input id="auto-all" type="checkbox">
+            <span class="switch-track" aria-hidden="true"></span>
+          </span>
+        </label>
+
+        <p class="hint">仅当原生授权卡的来源名称和授权按钮完全匹配时自动点击。</p>
+        <button id="save-consent" class="btn btn-secondary btn-full" type="submit" disabled>保存网页设置</button>
+        <p id="consent-message" class="message" role="status" aria-live="polite"></p>
+      </form>
+    </section>
+  </div>
+</body>
+</html>

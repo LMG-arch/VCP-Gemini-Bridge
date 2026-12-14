@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="vcp-desktop-token" content="__VCP_DESKTOP_TOKEN__">
+  <title>VCP Gemini Bridge · 桌面控制中心</title>
+  <link rel="icon" type="image/png" href="/assets/icon.png">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <img class="brand-icon" src="/assets/icon.png" alt="VCP Gemini Bridge">
+        <div class="brand-meta">
+          <h1>VCP Gemini Bridge</h1>
+          <span class="version-tag">桌面控制与设置中心</span>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="功能导航">
+        <button class="nav-item is-active" data-tab="overview" type="button">
+          <span class="nav-dot"></span><span>总览与启停</span>
+        </button>
+        <button class="nav-item" data-tab="settings" type="button">
+          <span class="nav-dot"></span><span>连接与配置</span>
+        </button>
+        <button class="nav-item" data-tab="agents" type="button">
+          <span class="nav-dot"></span><span>VCP 角色中心</span>
+        </button>
+        <button class="nav-item" data-tab="tools" type="button">
+          <span class="nav-dot"></span><span>工具目录与调试</span>
+        </button>
+        <button class="nav-item" data-tab="logs" type="button">
+          <span class="nav-dot"></span><span>运行日志</span>
+          <span class="nav-badge" id="nav-log-count">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="mini-status">
+          <span class="mini-label">Tailscale 节点</span>
+          <span class="mini-value mono" id="sidebar-host">探测中…</span>
+        </div>
+        <div class="sidebar-actions">
+          <button id="btn-refresh-all" class="btn btn-secondary btn-sm" type="button">刷新状态</button>
+          <button id="btn-theme-toggle" class="btn btn-secondary btn-sm" type="button">切换主题</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- 1. 总览与启停 -->
+      <section class="panel is-active" id="tab-overview">
+        <header class="panel-header">
+          <div>
+            <h2>运行总览与一键控制</h2>
+            <p class="panel-sub">管理本机 VCP Streamable HTTP MCP 服务、Tailscale Funnel 独立路径与 Gemini 接入地址。</p>
+          </div>
+          <div class="header-actions">
+            <button id="btn-copy-url-top" class="btn btn-primary" type="button">复制 Gemini 连接地址</button>
+          </div>
+        </header>
+
+        <div class="cards-grid two-col">
+          <article class="card">
+            <div class="card-head">
+              <h3>MCP 桥接服务</h3>
+              <span class="pill" id="badge-service" data-tone="muted">未知</span>
+            </div>
+            <dl class="kv-list">
+              <div><dt>监听端口</dt><dd class="mono" id="ov-port">8770</dd></div>
+              <div><dt>挂载路径</dt><dd class="mono" id="ov-mount">/vcp</dd></div>
+              <div><dt>运行来源</dt><dd id="ov-source">—</dd></div>
+            </dl>
+            <div class="btn-row">
+              <button id="btn-svc-start" class="btn btn-primary" type="button">启动服务</button>
+              <button id="btn-svc-restart" class="btn btn-secondary" type="button">重启</button>
+              <button id="btn-svc-stop" class="btn btn-danger" type="button">停止服务</button>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <h3>Tailscale Funnel 公网转发</h3>
+              <span class="pill" id="badge-funnel" data-tone="muted">未知</span>
+            </div>
+            <dl class="kv-list">
+              <div><dt>公网域名</dt><dd class="mono" id="ov-host">—</dd></div>
+              <div><dt>共存提示</dt><dd id="ov-coexist">检查中…</dd></div>
+              <div><dt>状态说明</dt><dd id="ov-funnel-msg">—</dd></div>
+            </dl>
+            <div class="btn-row">
+              <button id="btn-funnel-on" class="btn btn-primary" type="button">开启 Funnel</button>
+              <button id="btn-funnel-off" class="btn btn-secondary" type="button">关闭本路径 Funnel</button>
+            </div>
+          </article>
+        </div>
+
+        <article class="card">
+          <div class="card-head">
+            <h3>VCP 核心链路实时健康看板</h3>
+            <span class="muted-text" id="ov-scale">—</span>
+          </div>
+          <div class="health-grid">
+            <div class="health-tile" id="tile-memory" data-ok="unknown">
+              <span class="tile-title">RiverMemo 记忆 API</span>
+              <span class="tile-desc">vcp-main /v1/memory/search</span>
+              <span class="tile-state">检测中</span>
+            </div>
+            <div class="health-tile" id="tile-humantool" data-ok="unknown">
+              <span class="tile-title">HumanTool 执行总线</span>
+              <span class="tile-desc">POST /v1/human/tool</span>
+              <span class="tile-state">检测中</span>
+            </div>
+            <div class="health-tile" id="tile-bridge" data-ok="unknown">
+              <span class="tile-title">AntigravityBridge</span>
+              <span class="tile-desc">OneRing 与原生 RAG 管线</span>
+              <span class="tile-state">检测中</span>
+            </div>
+            <div class="health-tile" id="tile-pf" data-ok="unknown">
+              <span class="tile-title">ProjectForge (V工程)</span>
+              <span class="tile-desc">VCPChat 分布式工程同库</span>
+              <span class="tile-state">检测中</span>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h3>Gemini 网页端接入凭证</h3>
+            <span class="pill" data-tone="info">64 位独立路径密钥</span>
+          </div>
+          <div class="url-box">
+            <code class="mono" id="ov-url-preview">加载中…</code>
+            <div class="url-actions">
+              <button id="btn-copy-url" class="btn btn-accent-outline" type="button">复制完整地址</button>
+              <button id="btn-rotate-key" class="btn btn-danger-outline" type="button">轮换访问密钥</button>
+            </div>
+          </div>
+          <p class="hint">
+            打开 <strong>gemini.google.com</strong> →「已连接的应用 / 连接器」→「添加自定义应用」，粘贴复制好的完整地址即可使用全部 13 个 VCP 工具。为防泄露，界面仅展示脱敏预览。
+          </p>
+        </article>
+      </section>
+
+      <!-- 2. 连接与配置 -->
+      <section class="panel" id="tab-settings">
+        <header class="panel-header">
+          <div>
+            <h2>连接参数与 VCP 路径设置</h2>
+            <p class="panel-sub">配置保存在项目独立的本地文件，不会修改原有的 <code>vcp-studio-secrets.json</code> 或 <code>VCPToolBox</code>。</p>
+          </div>
+        </header>
+
+        <form id="settings-form" class="card form-card" novalidate>
+          <div class="form-section">
+            <h3>桥接服务与 Tailscale 挂载</h3>
+            <div class="form-grid">
+              <label class="field">
+                <span>MCP 本地监听端口</span>
+                <input id="cfg-port" type="number" min="1" max="65535" value="8770" class="input mono">
+                <small>命令行/桌面托管默认 8770，与原 8765 及扩展 18770 隔离。</small>
+              </label>
+              <label class="field">
+                <span>Tailscale Funnel 挂载路径</span>
+                <input id="cfg-mount" type="text" value="/vcp" placeholder="/vcp" class="input mono">
+                <small>推荐保持 <code>/vcp</code>，与根路径 <code>/</code> 的文件服务和平共存。</small>
+              </label>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <h3>VCP 服务端点与身份（留空则自动继承 vcp-agent-studio）</h3>
+            <div class="form-grid">
+              <label class="field">
+                <span>VCP 主服务地址 (vcpUrl)</span>
+                <input id="cfg-vcp-url" type="text" placeholder="默认 http://127.0.0.1:6005" class="input mono">
+              </label>
+              <label class="field">
+                <span>HumanTool 地址 (humanToolUrl)</span>
+                <input id="cfg-ht-url" type="text" placeholder="默认 http://127.0.0.1:6007" class="input mono">
+              </label>
+              <label class="field">
+                <span>默认用户称呼 (defaultUserName)</span>
+                <input id="cfg-user" type="text" placeholder="自动读取 registry.json（如 DemoUser）" class="input">
+              </label>
+              <label class="field">
+                <span>vcp-studio-secrets.json 路径覆写</span>
+                <input id="cfg-secrets-file" type="text" placeholder="默认 ~/.vcp/vcp-studio-secrets.json" class="input mono">
+              </label>
+              <label class="field">
+                <span>VCPToolBox 根目录</span>
+                <input id="cfg-toolbox-root" type="text" placeholder="留空自动继承" class="input mono">
+              </label>
+              <label class="field">
+                <span>vcp-agent-studio 插件目录</span>
+                <input id="cfg-studio-root" type="text" placeholder="留空自动继承" class="input mono">
+              </label>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <h3>独立 Token 覆写（可选，留空保持不变）</h3>
+            <div class="form-grid">
+              <div class="field">
+                <label for="cfg-mem-token">Memory Token 覆写 <span class="pill pill-sm" id="pill-local-mem" data-tone="muted">继承中</span></label>
+                <input id="cfg-mem-token" type="password" placeholder="输入新值以本地覆写；留空保持不变" class="input mono" autocomplete="off">
+                <label class="check-row"><input id="cfg-clear-mem" type="checkbox"> 清除本地覆写，恢复继承</label>
+              </div>
+              <div class="field">
+                <label for="cfg-ht-token">HumanTool Token 覆写 <span class="pill pill-sm" id="pill-local-ht" data-tone="muted">继承中</span></label>
+                <input id="cfg-ht-token" type="password" placeholder="输入新值以本地覆写；留空保持不变" class="input mono" autocomplete="off">
+                <label class="check-row"><input id="cfg-clear-ht" type="checkbox"> 清除本地覆写，恢复继承</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-footer">
+            <div class="muted-text mono" id="cfg-sources-info">配置文件路径加载中…</div>
+            <div class="btn-row">
+              <button id="btn-save-config" class="btn btn-primary" type="submit">保存配置</button>
+              <button id="btn-save-restart" class="btn btn-accent-outline" type="button">保存并重启服务</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- 3. VCP 角色中心 -->
+      <section class="panel" id="tab-agents">
+        <header class="panel-header">
+          <div>
+            <h2>VCP 角色中心</h2>
+            <p class="panel-sub">查看可供网页端 Gemini 一键唤醒的 VCP Agent，并实时预览人设与 OneRing 跨端流水。</p>
+          </div>
+          <button id="btn-reload-agents" class="btn btn-secondary" type="button">刷新角色列表</button>
+        </header>
+
+        <div class="split-layout">
+          <div class="agent-grid" id="agent-grid"></div>
+          <article class="card detail-card" id="agent-preview-card">
+            <div class="card-head">
+              <h3 id="preview-agent-title">点击左侧角色预览</h3>
+              <span class="pill" id="preview-agent-maid" data-tone="info">—</span>
+            </div>
+            <div id="preview-agent-body" class="preview-body">
+              <p class="muted-text">选择任意 VCP Agent 卡片，即可预览清洗后提供给网页端 Gemini 的人设与 OneRing 短期流水。</p>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 4. 工具目录与调试 -->
+      <section class="panel" id="tab-tools">
+        <header class="panel-header">
+          <div>
+            <h2>VCP 工具目录与在线调试</h2>
+            <p class="panel-sub">检索本机已启用的 VCP 插件参数文档，并可直接通过 HumanTool 测试调用。</p>
+          </div>
+          <div class="search-bar">
+            <input id="tool-search" type="search" class="input" placeholder="按名称 / 描述 / 命令搜索工具…">
+            <select id="tool-type" class="input select-sm">
+              <option value="all">全部类型</option>
+              <option value="synchronous">synchronous</option>
+              <option value="hybridservice">hybridservice</option>
+              <option value="asynchronous">asynchronous</option>
+            </select>
+          </div>
+        </header>
+
+        <div class="split-layout">
+          <div class="tool-list card" id="tool-list"></div>
+          <div class="tool-workbench">
+            <article class="card" id="tool-detail-card">
+              <div class="card-head">
+                <h3 id="td-title">选择左侧工具查看文档</h3>
+                <span class="pill" id="td-type" data-tone="muted">—</span>
+              </div>
+              <div id="td-body" class="preview-body">
+                <p class="muted-text">点击左侧任意 VCP 插件可展开它的 <code>invocationCommands</code>、参数列表与调用示例。</p>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h3>HumanTool 快速联调</h3>
+                <span class="muted-text" id="test-elapsed"></span>
+              </div>
+              <div class="form-grid">
+                <label class="field">
+                  <span>目标工具名 (toolName)</span>
+                  <input id="test-tool-name" type="text" class="input mono" value="SciCalculator" placeholder="如 SciCalculator / AntigravityBridge">
+                </label>
+                <label class="field">
+                  <span>快速示例</span>
+                  <div class="btn-row">
+                    <button class="btn btn-secondary btn-sm" type="button" data-preset="calc">计算器示例</button>
+                    <button class="btn btn-secondary btn-sm" type="button" data-preset="onering">OneRing 列表</button>
+                  </div>
+                </label>
+              </div>
+              <label class="field">
+                <span>参数 JSON (arguments)</span>
+                <textarea id="test-tool-args" class="textarea mono" rows="4">{"expression": "sqrt(144) + 7"}</textarea>
+              </label>
+              <div class="btn-row">
+                <button id="btn-run-tool-test" class="btn btn-primary" type="button">发送测试调用</button>
+              </div>
+              <pre class="code-out mono" id="test-tool-output">等待测试调用…</pre>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. 运行日志 -->
+      <section class="panel" id="tab-logs">
+        <header class="panel-header">
+          <div>
+            <h2>运行日志</h2>
+            <p class="panel-sub">展示本桌面控制中心操作日志与托管 MCP 子进程的实时输出。</p>
+          </div>
+          <div class="btn-row">
+            <button id="btn-refresh-logs" class="btn btn-secondary" type="button">刷新</button>
+            <button id="btn-copy-logs" class="btn btn-secondary" type="button">复制日志</button>
+            <button id="btn-clear-logs" class="btn btn-danger-outline" type="button">清空日志</button>
+          </div>
+        </header>
+        <article class="card log-card">
+          <div class="log-list mono" id="log-list"></div>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+</body>
+</html>

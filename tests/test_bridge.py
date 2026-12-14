@@ -1,0 +1,516 @@
+"""VCP-Gemini-Bridge 全链路单元与集成测试套件。"""
+
+from __future__ import annotations
+
+import hmac
+import io
+import json
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+
+import httpx
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import server as mcp_server  # noqa: E402
+from vcp_client import VcpBridgeClient, VcpClientError, unwrap_tool_payload  # noqa: E402
+from vcp_config import (  # noqa: E402
+    ConfigError,
+    VcpSettings,
+    clean_vcp_persona_text,
+    is_endpoint_allowed,
+    load_agents,
+    load_local_bridge_config,
+    load_or_create_endpoint_key,
+    load_vcp_settings,
+    rotate_endpoint_key,
+    save_local_bridge_config,
+    scan_vcp_plugins,
+)
+from native import host as native_host  # noqa: E402
+import desktop_server  # noqa: E402
+
+
+class ConfigTests(unittest.TestCase):
+    def test_endpoint_allowlist(self) -> None:
+        self.assertTrue(is_endpoint_allowed("http://127.0.0.1:6005"))
+        self.assertTrue(is_endpoint_allowed("http://localhost:6007"))
+        self.assertTrue(is_endpoint_allowed("http://[::1]:6005"))
+        self.assertTrue(is_endpoint_allowed("https://example.ts.net"))
+        self.assertFalse(is_endpoint_allowed("http://192.168.1.20:6005"))
+        self.assertFalse(is_endpoint_allowed("http://example.com"))
+        self.assertFalse(is_endpoint_allowed("file:///etc/passwd"))
+
+    def test_key_lifecycle_and_settings_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            key1 = load_or_create_endpoint_key(state_dir, create=True)
+            key2 = load_or_create_endpoint_key(state_dir, create=False)
+            self.assertEqual(key1, key2)
+            self.assertEqual(len(key1), 64)
+
+            secrets_file = root / "secrets.json"
+            secrets_file.write_text(json.dumps({
+                "vcpUrl": "http://127.0.0.1:6005",
+                "humanToolUrl": "http://127.0.0.1:6007",
+                "memoryToken": "mem-secret-xyz",
+                "humanToolToken": "ht-secret-abc",
+            }), encoding="utf-8")
+            settings = load_vcp_settings(state_dir=state_dir, secrets_file=secrets_file, studio_root=root / "none")
+            summary = json.dumps(settings.public_summary(), ensure_ascii=False)
+            self.assertNotIn("mem-secret-xyz", summary)
+            self.assertNotIn("ht-secret-abc", summary)
+            self.assertTrue(settings.public_summary()["has_memory_token"])
+            self.assertTrue(settings.public_summary()["has_human_tool_token"])
+
+    def test_persona_cleaning_and_plugin_scan(self) -> None:
+        raw = (
+            "<---VCP记忆思维区Start--->\n[[Nova::Time]]\n<---VCP记忆思维区End--->\n"
+            "<span style='color:red'>你好</span> {{VCPInfo}} archery:no_reply。\n正文保留。"
+        )
+        cleaned = clean_vcp_persona_text("Nova", raw)
+        self.assertNotIn("VCP记忆思维区", cleaned)
+        self.assertNotIn("{{VCPInfo}}", cleaned)
+        self.assertNotIn("<span", cleaned)
+        self.assertNotIn("archery:no_reply", cleaned)
+        self.assertIn("正文保留。", cleaned)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "dailynote" / "Nova").mkdir(parents=True)
+            (root / "Agent").mkdir(parents=True)
+            (root / "Agent" / "Nova.txt").write_text("我是Nova。", encoding="utf-8")
+            (root / "Agent" / "DreamTest.txt").write_text("ignored", encoding="utf-8")
+            plugin_ok = root / "Plugin" / "Calc"
+            plugin_ok.mkdir(parents=True)
+            (plugin_ok / "plugin-manifest.json").write_text(json.dumps({
+                "name": "Calc",
+                "displayName": "计算器",
+                "pluginType": "synchronous",
+                "capabilities": {"invocationCommands": [{"command": "Eval", "description": "计算"}]},
+            }), encoding="utf-8")
+            plugin_blk = root / "Plugin" / "BlockedTool"
+            plugin_blk.mkdir(parents=True)
+            (plugin_blk / "plugin-manifest.json.block").write_text(json.dumps({
+                "name": "BlockedTool",
+                "pluginType": "synchronous",
+            }), encoding="utf-8")
+
+            settings = VcpSettings(vcp_toolbox_root=root)
+            agents = load_agents(settings)
+            self.assertEqual([a["name"] for a in agents["agents"]], ["Nova"])
+            plugins = scan_vcp_plugins(settings)
+            self.assertEqual([p["name"] for p in plugins], ["Calc"])
+            self.assertTrue(plugins[0]["callable"])
+
+
+class ClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_memory_native_fallback_and_scope_retry(self) -> None:
+        calls: list[tuple[str, dict]] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            calls.append((request.url.path, body))
+            if request.url.path == "/v1/human/tool":
+                # 模拟 AntigravityBridge 不可用，触发降级到 /v1/memory/search
+                return httpx.Response(503, json={"error": "bridge down"})
+            if request.url.path == "/v1/memory/search":
+                if "metaThinking" in body:
+                    return httpx.Response(403, json={"error": "pool out of scope"})
+                return httpx.Response(200, json={"direct": [{"rank": 1, "diary": "VCP开发", "file": "a.txt", "text": "ok", "score": 0.9}]})
+            return httpx.Response(404)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            studio = Path(tmp) / "studio"
+            (studio / "agents").mkdir(parents=True)
+            (studio / "agents" / "registry.json").write_text(json.dumps({
+                "activeAgent": "Nova",
+                "defaultUserName": "DemoUser",
+                "agents": [{
+                    "name": "Nova",
+                    "maid": "Nova",
+                    "diaries": ["Nova", "公共的知识"],
+                    "nativeRagBridgeEnabled": True,
+                    "metaThinkingEnabled": True,
+                    "autoDiaryEnabled": True,
+                }],
+            }), encoding="utf-8")
+            settings = VcpSettings(
+                memory_token="mem-token",
+                human_tool_token="ht-token",
+                studio_root=studio,
+            )
+            client = VcpBridgeClient(settings, transport=httpx.MockTransport(handler))
+            res = await client.memory_search(query="最近聊了啥", agent_name="Nova")
+            self.assertEqual(res["direct"][0]["diary"], "VCP开发")
+            self.assertEqual([p for p, _ in calls], ["/v1/human/tool", "/v1/memory/search", "/v1/memory/search"])
+            self.assertIn("metaThinking", calls[1][1])
+            self.assertNotIn("metaThinking", calls[2][1])
+
+    async def test_diary_onering_projectforge(self) -> None:
+        captured: list[dict] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            captured.append(body)
+            name = body["name"]
+            if name == "AntigravityBridge" and body["arguments"]["command"] == "read":
+                return httpx.Response(200, json={"status": "success", "result": json.dumps({"messages": [{"id": 1, "content": "hi"}]})})
+            return httpx.Response(200, json={"status": "success", "tool_call_record_id": "tcr-42"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            studio = Path(tmp) / "studio"
+            (studio / "agents").mkdir(parents=True)
+            (studio / "agents" / "registry.json").write_text(json.dumps({
+                "activeAgent": "DeepSeekOfficial",
+                "defaultUserName": "DemoUser",
+                "agents": [{"name": "DeepSeekOfficial", "maid": "DeepSeek", "autoDiaryEnabled": True}],
+            }), encoding="utf-8")
+            settings = VcpSettings(human_tool_token="ht-token", studio_root=studio)
+            client = VcpBridgeClient(settings, transport=httpx.MockTransport(handler))
+
+            with self.assertRaises(VcpClientError):
+                await client.diary_write(agent_name="DeepSeekOfficial", mode="update", target="too short", replace="x")
+
+            await client.diary_write(
+                agent_name="DeepSeekOfficial",
+                content="完成 VCP-Gemini-Bridge 骨架",
+                tags=["VCP", "Gemini"],
+                title="搭建记录",
+            )
+            self.assertEqual(captured[-1]["name"], "DailyNote")
+            self.assertEqual(captured[-1]["arguments"]["maid"], "DeepSeek")
+            self.assertEqual(captured[-1]["arguments"]["folder"], "DeepSeek")
+            self.assertRegex(captured[-1]["arguments"]["Content"], r"^\[\d{2}:\d{2}\]\n")
+
+            read_res = await client.onering_read(agent_name="DeepSeekOfficial", limit=5)
+            self.assertEqual(read_res["messages"][0]["content"], "hi")
+
+            await client.onering_sync(agent_name="DeepSeekOfficial", user_text="测试", assistant_text="通过")
+            self.assertEqual(captured[-1]["arguments"]["frontendSource"], "GeminiWeb")
+            self.assertEqual(captured[-1]["arguments"]["senderName"], "DemoUser")
+
+            await client.projectforge(command="ListProjects", agent_name="DeepSeekOfficial")
+            self.assertEqual(captured[-1]["name"], "ProjectForge")
+            self.assertEqual(captured[-1]["arguments"]["maid"], "DeepSeek")
+
+
+class McpServerAsgiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_security_gates_dual_paths_and_13_tools(self) -> None:
+        async def backend_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            if request.url.path == "/v1/memory/search":
+                return httpx.Response(400)
+            if request.url.path == "/v1/human/tool":
+                if body["name"] == "AntigravityBridge":
+                    return httpx.Response(200, json={"status": "success", "result": json.dumps({"agents": ["Nova"]})})
+                if body["name"] == "ProjectForge":
+                    return httpx.Response(200, json={"status": "success", "workspaces": []})
+                return httpx.Response(200, json={"status": "success", "echo": body})
+            return httpx.Response(404)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Plugin" / "SciCalculator").mkdir(parents=True)
+            (root / "Plugin" / "SciCalculator" / "plugin-manifest.json").write_text(json.dumps({
+                "name": "SciCalculator",
+                "displayName": "科学计算器",
+                "pluginType": "synchronous",
+                "capabilities": {"invocationCommands": [{"commandIdentifier": "Eval", "description": "计算"}]},
+            }), encoding="utf-8")
+            (root / "Agent").mkdir(parents=True)
+            (root / "Agent" / "Nova.txt").write_text("我是Nova。", encoding="utf-8")
+
+            settings = VcpSettings(
+                memory_token="mem-token",
+                human_tool_token="ht-token",
+                vcp_toolbox_root=root,
+            )
+            client = VcpBridgeClient(settings, transport=httpx.MockTransport(backend_handler))
+            key = b"a" * 64
+            shutdown_called = {"flag": False}
+            asgi_app = mcp_server.build_app(
+                client,
+                key,
+                "node.tail123.ts.net",
+                8770,
+                mount_path="/vcp",
+                shutdown_cb=lambda: shutdown_called.__setitem__("flag", True),
+            )
+
+            transport = httpx.ASGITransport(app=asgi_app)
+            async with asgi_app.app.router.lifespan_context(asgi_app.app):
+                async with httpx.AsyncClient(transport=transport, base_url="https://node.tail123.ts.net") as http:
+                    # 1. 安全闸门测试
+                    bad_path = await http.post("/vcp/mcp/" + ("b" * 64), headers={"Host": "node.tail123.ts.net"})
+                    self.assertEqual(bad_path.status_code, 404)
+
+                    bad_query = await http.post(f"/vcp/mcp/{key.decode()}?x=1", headers={"Host": "node.tail123.ts.net"})
+                    self.assertEqual(bad_query.status_code, 404)
+
+                    bad_host = await http.post(f"/vcp/mcp/{key.decode()}", headers={"Host": "evil.com"})
+                    self.assertEqual(bad_host.status_code, 421)
+
+                    bad_origin = await http.post(
+                        f"/vcp/mcp/{key.decode()}",
+                        headers={"Host": "node.tail123.ts.net", "Origin": "https://evil.com"},
+                    )
+                    self.assertEqual(bad_origin.status_code, 403)
+
+                    # 2. 双路径兼容（/mcp/<key> 与 /vcp/mcp/<key> 均应通过）
+                    mcp_headers = {
+                        "Host": "node.tail123.ts.net",
+                        "Origin": "https://gemini.google.com",
+                        "Accept": "application/json, text/event-stream",
+                        "Content-Type": "application/json",
+                    }
+                    for path in (f"/mcp/{key.decode()}", f"/vcp/mcp/{key.decode()}"):
+                        init_res = await http.post(
+                            path,
+                            headers=mcp_headers,
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "initialize",
+                                "params": {
+                                    "protocolVersion": "2025-03-26",
+                                    "capabilities": {},
+                                    "clientInfo": {"name": "test", "version": "1.0"},
+                                },
+                            },
+                        )
+                        self.assertEqual(init_res.status_code, 200)
+                        self.assertEqual(init_res.headers.get("cache-control"), "no-store")
+                        self.assertEqual(init_res.json()["result"]["serverInfo"]["name"], "VCP Gemini Bridge")
+
+                    # 3. tools/list 校验 13 个工具且无 anyOf/oneOf
+                    list_res = await http.post(
+                        f"/mcp/{key.decode()}",
+                        headers=mcp_headers,
+                        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                    )
+                    self.assertEqual(list_res.status_code, 200)
+                    tools = list_res.json()["result"]["tools"]
+                    self.assertEqual(len(tools), 13)
+                    for tool in tools:
+                        schema_text = json.dumps(tool["inputSchema"])
+                        self.assertNotIn("anyOf", schema_text, f"{tool['name']} schema contains anyOf")
+                        self.assertNotIn("oneOf", schema_text, f"{tool['name']} schema contains oneOf")
+
+                    # 4. tools/call 端到端测试
+                    call_res = await http.post(
+                        f"/mcp/{key.decode()}",
+                        headers=mcp_headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {"name": "vcp_call_tool", "arguments": {"tool_name": "SciCalculator", "arguments": {"expression": "1+1"}}},
+                        },
+                    )
+                    self.assertEqual(call_res.status_code, 200)
+                    payload = call_res.json()["result"]
+                    self.assertFalse(payload.get("isError", False))
+
+                # 5. 本地签名控制通道测试
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8770") as local_http:
+                    unauth = await local_http.get("/local/status", headers={"Host": "127.0.0.1:8770"})
+                    self.assertEqual(unauth.status_code, 404)
+
+                    status_sig = mcp_server.proof(key, b"GET /local/status")
+                    status_res = await local_http.get(
+                        "/local/status",
+                        headers={"Host": "127.0.0.1:8770", "X-Bridge-Proof": status_sig},
+                    )
+                    self.assertEqual(status_res.status_code, 200)
+                    self.assertTrue(status_res.json()["health"]["humanTool"])
+                    expected_reply_sig = mcp_server.proof(key, b"GET /local/status\n" + status_res.content)
+                    self.assertTrue(hmac.compare_digest(status_res.headers["x-bridge-proof"], expected_reply_sig))
+
+                    stop_sig = mcp_server.proof(key, b"POST /local/shutdown")
+                    stop_res = await local_http.post(
+                        "/local/shutdown",
+                        headers={"Host": "127.0.0.1:8770", "X-Bridge-Proof": stop_sig},
+                    )
+                    self.assertEqual(stop_res.status_code, 200)
+                    self.assertTrue(shutdown_called["flag"])
+
+
+class NativeHostTests(unittest.TestCase):
+    def test_tailscale_coexistence_with_root_8765(self) -> None:
+        cfg = {
+            "TCP": {"443": {"HTTPS": True}},
+            "Web": {
+                "demo-node.tail000000.ts.net:443": {
+                    "Handlers": {
+                        "/": {"Proxy": "http://127.0.0.1:8765"},
+                    }
+                }
+            },
+            "AllowFunnel": {"demo-node.tail000000.ts.net:443": True},
+        }
+        # '/' 已被 8765 占用时，'/vcp' 应判定为 'off'（可共存，无冲突），而 '/' 判定为 'conflict'
+        self.assertEqual(native_host.handler_state_for_mount(cfg, "demo-node.tail000000.ts.net:443", "/vcp"), "off")
+        self.assertEqual(native_host.handler_state_for_mount(cfg, "demo-node.tail000000.ts.net:443", ""), "conflict")
+
+        # 添加 '/vcp' 后判定为 'on'
+        cfg["Web"]["demo-node.tail000000.ts.net:443"]["Handlers"]["/vcp"] = {"Proxy": "http://127.0.0.1:18770"}
+        self.assertEqual(native_host.handler_state_for_mount(cfg, "demo-node.tail000000.ts.net:443", "/vcp"), "on")
+
+    def test_native_frame_validation(self) -> None:
+        raw = json.dumps({"action": "start", "mount_path": "/vcp"}).encode("utf-8")
+        stream = io.BytesIO(struct.pack("<I", len(raw)) + raw)
+        parsed = native_host.read_request(stream)
+        self.assertEqual(parsed, {"action": "start", "mount_path": "/vcp"})
+
+        bad_raw = b'{"action":"status","action":"stop"}'
+        bad_stream = io.BytesIO(struct.pack("<I", len(bad_raw)) + bad_raw)
+        with self.assertRaises(native_host.HostError):
+            native_host.read_request(bad_stream)
+
+        self.assertEqual(unwrap_tool_payload({"result": '{"a": 1}'}), {"a": 1})
+
+
+class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_desktop_api_security_config_and_workbench(self) -> None:
+        async def backend_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            if request.url.path == "/v1/memory/search":
+                return httpx.Response(400)
+            if request.url.path == "/v1/human/tool":
+                if body["name"] == "AntigravityBridge" and body["arguments"].get("command") == "read":
+                    return httpx.Response(200, json={"status": "success", "result": json.dumps({"messages": [{"id": 9, "content": "桌面测试流水", "frontendSource": "VCPChat"}]})})
+                if body["name"] == "AntigravityBridge":
+                    return httpx.Response(200, json={"status": "success", "result": json.dumps({"agents": ["Nova"]})})
+                if body["name"] == "ProjectForge":
+                    return httpx.Response(200, json={"status": "success", "workspaces": []})
+                return httpx.Response(200, json={"status": "success", "answer": 19})
+            return httpx.Response(404)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            toolbox = root / "toolbox"
+            (toolbox / "Plugin" / "SciCalculator").mkdir(parents=True)
+            (toolbox / "Plugin" / "SciCalculator" / "plugin-manifest.json").write_text(json.dumps({
+                "name": "SciCalculator",
+                "displayName": "科学计算器",
+                "pluginType": "synchronous",
+                "capabilities": {"invocationCommands": [{"commandIdentifier": "Eval", "description": "数学计算"}]},
+            }), encoding="utf-8")
+            (toolbox / "Agent").mkdir(parents=True)
+            (toolbox / "Agent" / "Nova.txt").write_text("我是Nova。", encoding="utf-8")
+
+            # 1. 本地配置保存与密钥轮换测试
+            saved = save_local_bridge_config({
+                "port": 8775,
+                "mountPath": "/vcp",
+                "vcpUrl": "http://127.0.0.1:6005",
+                "humanToolUrl": "http://127.0.0.1:6007",
+                "vcpToolBoxRoot": str(toolbox),
+                "studioRoot": str(root / "empty-studio"),
+                "memoryToken": "mem-override-1",
+                "humanToolToken": "ht-override-1",
+            }, state_dir=state_dir)
+            self.assertEqual(saved["port"], 8775)
+            self.assertTrue(saved["hasLocalMemoryToken"])
+            self.assertNotIn("mem-override-1", json.dumps(saved))
+
+            with self.assertRaises(ConfigError):
+                save_local_bridge_config({"vcpUrl": "http://evil.example.com:6005"}, state_dir=state_dir)
+
+            k1 = load_or_create_endpoint_key(state_dir, create=True)
+            k2 = rotate_endpoint_key(state_dir)
+            self.assertNotEqual(k1, k2)
+            self.assertEqual(load_or_create_endpoint_key(state_dir, create=False), k2)
+
+            # 2. 桌面后端 ASGI 端到端测试
+            manager = desktop_server.DesktopBridgeManager(
+                state_dir=state_dir,
+                transport=httpx.MockTransport(backend_handler),
+            )
+            app, token = desktop_server.build_desktop_app(manager, ui_port=18771, session_token="test-desktop-token")
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18771") as http:
+                # 首页注入 token 且拦截非法 Host
+                bad_host = await http.get("/", headers={"Host": "evil.com"})
+                self.assertEqual(bad_host.status_code, 421)
+
+                page = await http.get("/", headers={"Host": "127.0.0.1:18771"})
+                self.assertEqual(page.status_code, 200)
+                self.assertIn(token, page.text)
+
+                # 静态资源
+                js_res = await http.get("/assets/app.js", headers={"Host": "127.0.0.1:18771"})
+                self.assertEqual(js_res.status_code, 200)
+
+                # API 鉴权拦截
+                unauth = await http.get("/api/state", headers={"Host": "127.0.0.1:18771"})
+                self.assertEqual(unauth.status_code, 401)
+                bad_origin = await http.get(
+                    "/api/state",
+                    headers={"Host": "127.0.0.1:18771", "X-Desktop-Token": token, "Origin": "https://evil.com"},
+                )
+                self.assertEqual(bad_origin.status_code, 403)
+
+                auth_headers = {"Host": "127.0.0.1:18771", "X-Desktop-Token": token, "Origin": "http://127.0.0.1:18771"}
+                state_res = await http.get("/api/state", headers=auth_headers)
+                self.assertEqual(state_res.status_code, 200)
+                state_data = state_res.json()
+                self.assertTrue(state_data["ok"])
+                self.assertEqual(state_data["service"]["port"], 8775)
+                self.assertTrue(state_data["vcp"]["health"]["humanTool"])
+
+                # 角色与预览
+                agents_res = await http.get("/api/agents", headers=auth_headers)
+                self.assertEqual(agents_res.status_code, 200)
+                preview_res = await http.post("/api/agents/preview", headers=auth_headers, json={"agentName": "Nova"})
+                self.assertEqual(preview_res.status_code, 200)
+                self.assertIn("我是Nova", preview_res.json()["persona"])
+
+                # 工具列表、详情与在线测试
+                tools_res = await http.get("/api/tools?keyword=calc", headers=auth_headers)
+                self.assertEqual(tools_res.status_code, 200)
+                self.assertEqual(tools_res.json()["tools"][0]["name"], "SciCalculator")
+
+                detail_res = await http.get("/api/tools/SciCalculator", headers=auth_headers)
+                self.assertEqual(detail_res.status_code, 200)
+                self.assertEqual(detail_res.json()["displayName"], "科学计算器")
+
+                test_res = await http.post(
+                    "/api/tools/test",
+                    headers=auth_headers,
+                    json={"toolName": "SciCalculator", "arguments": {"expression": "19"}},
+                )
+                self.assertEqual(test_res.status_code, 200)
+                self.assertEqual(test_res.json()["result"]["answer"], 19)
+
+                # 清除本地 token 覆写
+                cfg_res = await http.post(
+                    "/api/config",
+                    headers=auth_headers,
+                    json={"clearMemoryToken": True, "mountPath": "/vcp"},
+                )
+                self.assertEqual(cfg_res.status_code, 200)
+                self.assertFalse(load_local_bridge_config(state_dir)["hasLocalMemoryToken"])
+
+            # 3. Funnel 共存路由检测
+            ts_cfg = {
+                "TCP": {"443": {"HTTPS": True}},
+                "Web": {"node.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8765"}}}},
+                "AllowFunnel": {"node.ts.net:443": True},
+            }
+            inspected = desktop_server.inspect_funnel_handler(ts_cfg, "node.ts.net:443", "/vcp", "http://127.0.0.1:8770")
+            self.assertEqual(inspected["state"], "off")
+            self.assertEqual(inspected["otherHandlers"], {"/": "http://127.0.0.1:8765"})
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

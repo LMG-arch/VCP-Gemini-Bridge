@@ -1,0 +1,473 @@
+"use strict";
+
+const DESKTOP_TOKEN = document.querySelector('meta[name="vcp-desktop-token"]')?.content || "";
+const byId = (id) => document.getElementById(id);
+
+let currentState = null;
+let cachedAgents = [];
+let cachedTools = [];
+let selectedAgentName = "";
+let selectedToolName = "";
+
+function toast(text, tone = "info") {
+  const container = byId("toast-container");
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.dataset.tone = tone;
+  el.textContent = text;
+  container.append(el);
+  setTimeout(() => el.remove(), 3400);
+}
+
+async function api(path, options = {}) {
+  const headers = {
+    "X-Desktop-Token": DESKTOP_TOKEN,
+    ...(options.body ? { "Content-Type": "application/json" } : {}),
+    ...(options.headers || {}),
+  };
+  const res = await fetch(path, { ...options, headers });
+  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `请求失败（HTTP ${res.status}）`);
+  }
+  return data;
+}
+
+function setTile(id, okVal) {
+  const tile = byId(id);
+  if (!tile) return;
+  const stateEl = tile.querySelector(".tile-state");
+  if (okVal === true) {
+    tile.dataset.ok = "true";
+    stateEl.textContent = "已连通";
+  } else if (okVal === false) {
+    tile.dataset.ok = "false";
+    stateEl.textContent = "未连通";
+  } else {
+    tile.dataset.ok = "unknown";
+    stateEl.textContent = "未检测";
+  }
+}
+
+function renderState(state) {
+  currentState = state;
+  const svc = state.service || {};
+  const ts = state.tailscale || {};
+  const vcp = state.vcp || {};
+  const health = vcp.health || {};
+  const cfg = state.config || {};
+
+  const badgeSvc = byId("badge-service");
+  badgeSvc.textContent = svc.running ? "运行中" : "已停止";
+  badgeSvc.dataset.tone = svc.running ? "success" : "muted";
+
+  byId("ov-port").textContent = String(svc.port || 8770);
+  byId("ov-mount").textContent = svc.mountPath || "/vcp";
+  byId("ov-source").textContent = svc.running ? (svc.source || "运行中") : "未启动";
+  byId("ov-url-preview").textContent = svc.urlPreview || "—";
+
+  byId("btn-svc-start").disabled = Boolean(svc.running);
+  byId("btn-svc-stop").disabled = !svc.running;
+  byId("btn-svc-restart").disabled = !svc.running;
+
+  const badgeFunnel = byId("badge-funnel");
+  if (ts.funnel === "on") {
+    badgeFunnel.textContent = "公网已开启";
+    badgeFunnel.dataset.tone = "success";
+  } else if (ts.funnel === "conflict") {
+    badgeFunnel.textContent = "路径冲突";
+    badgeFunnel.dataset.tone = "danger";
+  } else if (ts.funnel === "off") {
+    badgeFunnel.textContent = "已关闭";
+    badgeFunnel.dataset.tone = "muted";
+  } else {
+    badgeFunnel.textContent = "不可用";
+    badgeFunnel.dataset.tone = "warn";
+  }
+
+  byId("ov-host").textContent = ts.hostname || "未连接 Tailscale";
+  byId("sidebar-host").textContent = ts.hostname || "未连接 Tailscale";
+  byId("ov-funnel-msg").textContent = ts.message || "—";
+
+  const otherKeys = Object.keys(ts.otherHandlers || {});
+  byId("ov-coexist").textContent = otherKeys.length
+    ? `与现有路由和平共存：${otherKeys.map((k) => `${k} → ${ts.otherHandlers[k]}`).join("；")}`
+    : "无其他冲突路由";
+
+  byId("btn-funnel-on").disabled = !svc.running || ts.funnel === "on" || !ts.hostname;
+  byId("btn-funnel-off").disabled = ts.funnel !== "on";
+
+  setTile("tile-memory", health.memoryApi);
+  setTile("tile-humantool", health.humanTool);
+  setTile("tile-bridge", health.antigravityBridge);
+  setTile("tile-pf", health.projectForge);
+
+  if (typeof vcp.agentCount === "number") {
+    byId("ov-scale").textContent = `当前默认角色：${vcp.activeAgent || "无"} · ${vcp.agentCount} 位角色 · ${vcp.callablePluginCount ?? 0}/${vcp.pluginCount ?? 0} 个可调用工具`;
+  } else {
+    byId("ov-scale").textContent = vcp.error || "尚未探测到 VCP 目录";
+  }
+
+  byId("nav-log-count").textContent = String(state.logsCount ?? 0);
+
+  // 同步设置表单
+  byId("cfg-port").value = String(cfg.port || 8770);
+  byId("cfg-mount").value = cfg.mountPath || "/vcp";
+  byId("cfg-vcp-url").value = cfg.vcpUrl || "";
+  byId("cfg-ht-url").value = cfg.humanToolUrl || "";
+  byId("cfg-user").value = cfg.defaultUserName || "";
+  byId("cfg-secrets-file").value = cfg.secretsFile || "";
+  byId("cfg-toolbox-root").value = cfg.vcpToolBoxRoot || "";
+  byId("cfg-studio-root").value = cfg.studioRoot || "";
+
+  const memPill = byId("pill-local-mem");
+  memPill.textContent = cfg.hasLocalMemoryToken ? "已本地覆写" : "自动继承";
+  memPill.dataset.tone = cfg.hasLocalMemoryToken ? "info" : "muted";
+  const htPill = byId("pill-local-ht");
+  htPill.textContent = cfg.hasLocalHumanToolToken ? "已本地覆写" : "自动继承";
+  htPill.dataset.tone = cfg.hasLocalHumanToolToken ? "info" : "muted";
+
+  byId("cfg-sources-info").textContent = `本地覆盖文件：${cfg.configPath || "—"}`;
+}
+
+async function refreshState(silent = false) {
+  try {
+    const state = await api("/api/state");
+    renderState(state);
+    if (!silent) toast("状态已刷新。", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+async function runButtonAction(button, fn, successText) {
+  button.disabled = true;
+  try {
+    const res = await fn();
+    if (res && res.service) renderState(res);
+    if (successText) toast(successText, "success");
+    await refreshLogs();
+  } catch (err) {
+    toast(err.message, "error");
+    await refreshState(true);
+  } finally {
+    if (currentState) renderState(currentState);
+  }
+}
+
+function readConfigPayload() {
+  return {
+    port: Number(byId("cfg-port").value || 8770),
+    mountPath: byId("cfg-mount").value.trim() || "/vcp",
+    vcpUrl: byId("cfg-vcp-url").value.trim(),
+    humanToolUrl: byId("cfg-ht-url").value.trim(),
+    defaultUserName: byId("cfg-user").value.trim(),
+    secretsFile: byId("cfg-secrets-file").value.trim(),
+    vcpToolBoxRoot: byId("cfg-toolbox-root").value.trim(),
+    studioRoot: byId("cfg-studio-root").value.trim(),
+    memoryToken: byId("cfg-mem-token").value.trim(),
+    humanToolToken: byId("cfg-ht-token").value.trim(),
+    clearMemoryToken: byId("cfg-clear-mem").checked,
+    clearHumanToolToken: byId("cfg-clear-ht").checked,
+  };
+}
+
+function clearTokenInputs() {
+  byId("cfg-mem-token").value = "";
+  byId("cfg-ht-token").value = "";
+  byId("cfg-clear-mem").checked = false;
+  byId("cfg-clear-ht").checked = false;
+}
+
+async function loadAgents() {
+  const grid = byId("agent-grid");
+  grid.innerHTML = '<div class="muted-text">正在读取 VCP 角色列表…</div>';
+  try {
+    const data = await api("/api/agents");
+    cachedAgents = data.agents || [];
+    grid.innerHTML = "";
+    if (!cachedAgents.length) {
+      grid.innerHTML = '<div class="muted-text">未发现可用的 VCP Agent。</div>';
+      return;
+    }
+    for (const agent of cachedAgents) {
+      const card = document.createElement("div");
+      card.className = "agent-item" + (agent.name === selectedAgentName ? " is-selected" : "");
+      card.innerHTML = `
+        <div class="item-title">
+          <span>${escapeHtml(agent.name)}</span>
+          <span class="pill pill-sm" data-tone="${agent.configured ? "info" : "muted"}">${agent.configured ? "已导入" : "原生txt"}</span>
+        </div>
+        <div class="item-sub">${escapeHtml(agent.title || "VCP Agent")} · 署名：${escapeHtml(agent.maid || agent.name)}</div>
+        <div class="tag-row">
+          ${(agent.diaries || []).slice(0, 4).map((d) => `<span class="mini-tag">${escapeHtml(d)}</span>`).join("")}
+        </div>
+      `;
+      card.addEventListener("click", () => previewAgent(agent.name));
+      grid.append(card);
+    }
+  } catch (err) {
+    grid.innerHTML = `<div class="muted-text">加载失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function previewAgent(name) {
+  selectedAgentName = name;
+  for (const el of document.querySelectorAll(".agent-item")) {
+    el.classList.toggle("is-selected", el.querySelector(".item-title span")?.textContent === name);
+  }
+  byId("preview-agent-title").textContent = `${name} · 正在加载…`;
+  byId("preview-agent-body").innerHTML = '<p class="muted-text">正在读取清洗人设与 OneRing 跨端流水…</p>';
+  try {
+    const data = await api("/api/agents/preview", {
+      method: "POST",
+      body: JSON.stringify({ agentName: name, includeOneRing: true }),
+    });
+    const ag = data.agent || {};
+    byId("preview-agent-title").textContent = `${ag.name || name}（${ag.title || "VCP Agent"}）`;
+    byId("preview-agent-maid").textContent = `署名：${ag.maid || name}`;
+
+    const oneRingMsgs = Array.isArray(data.oneRing?.messages) ? data.oneRing.messages : [];
+    const memoSummary = data.oneRing?.memo?.summary || "";
+    const sections = [];
+    sections.push(`<p><strong>默认日记本：</strong>${escapeHtml((ag.diaries || []).join("、") || "无")}</p>`);
+    if (memoSummary) {
+      sections.push(`<h4>OneRingMemo 短期摘要</h4><pre class="preview-pre">${escapeHtml(memoSummary)}</pre>`);
+    }
+    if (oneRingMsgs.length) {
+      const lines = oneRingMsgs.map((m) => `[${m.timestamp || ""}] ${m.senderName || m.role}@${m.frontendSource || "VCP"}: ${String(m.content || "").slice(0, 180)}`).join("\n");
+      sections.push(`<h4>最近 ${oneRingMsgs.length} 条 OneRing 跨端流水</h4><pre class="preview-pre mono">${escapeHtml(lines)}</pre>`);
+    } else if (data.oneRingError) {
+      sections.push(`<p class="muted-text">OneRing 读取提示：${escapeHtml(data.oneRingError)}</p>`);
+    }
+    sections.push(`<h4>清洗后人设预览（供网页端 Gemini 使用）</h4><pre class="preview-pre">${escapeHtml(data.persona || "(无内容)")}</pre>`);
+    byId("preview-agent-body").innerHTML = sections.join("");
+  } catch (err) {
+    byId("preview-agent-title").textContent = `${name} · 加载失败`;
+    byId("preview-agent-body").innerHTML = `<p class="muted-text">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+async function loadTools() {
+  const listEl = byId("tool-list");
+  const kw = encodeURIComponent(byId("tool-search").value.trim());
+  const ptype = encodeURIComponent(byId("tool-type").value);
+  try {
+    const data = await api(`/api/tools?keyword=${kw}&pluginType=${ptype}`);
+    cachedTools = data.tools || [];
+    listEl.innerHTML = "";
+    if (!cachedTools.length) {
+      listEl.innerHTML = '<div class="muted-text">未匹配到任何 VCP 插件。</div>';
+      return;
+    }
+    for (const tool of cachedTools) {
+      const item = document.createElement("div");
+      item.className = "tool-item" + (tool.name === selectedToolName ? " is-selected" : "");
+      item.innerHTML = `
+        <div class="item-title">
+          <span class="mono">${escapeHtml(tool.name)}</span>
+          <span class="pill pill-sm" data-tone="muted">${escapeHtml(tool.pluginType || "tool")}</span>
+        </div>
+        <div class="item-sub">${escapeHtml(tool.displayName || "")}</div>
+        <div class="item-sub">${escapeHtml((tool.summary || "").slice(0, 72))}</div>
+      `;
+      item.addEventListener("click", () => selectTool(tool.name));
+      listEl.append(item);
+    }
+  } catch (err) {
+    listEl.innerHTML = `<div class="muted-text">加载失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function selectTool(name) {
+  selectedToolName = name;
+  byId("test-tool-name").value = name;
+  for (const el of document.querySelectorAll(".tool-item")) {
+    el.classList.toggle("is-selected", el.querySelector(".item-title span")?.textContent === name);
+  }
+  byId("td-title").textContent = `${name} · 加载中…`;
+  try {
+    const detail = await api(`/api/tools/${encodeURIComponent(name)}`);
+    byId("td-title").textContent = `${detail.displayName || detail.name} (${detail.name})`;
+    byId("td-type").textContent = detail.pluginType || "tool";
+    const cmds = Array.isArray(detail.commands) ? detail.commands : [];
+    const html = [
+      `<p>${escapeHtml(detail.description || "无描述")}</p>`,
+      ...cmds.map((c) => {
+        const params = (c.parameters || []).map((p) => `- ${p.name} (${p.type || "any"}${p.required ? ", 必需" : ""}): ${p.description || ""}`).join("\n");
+        return `
+          <h4>命令：<code>${escapeHtml(c.commandIdentifier || c.command || "default")}</code></h4>
+          <p>${escapeHtml(c.description || "")}</p>
+          ${params ? `<pre class="preview-pre mono">${escapeHtml(params)}</pre>` : ""}
+          ${c.example ? `<pre class="preview-pre mono">${escapeHtml(c.example)}</pre>` : ""}
+        `;
+      }),
+    ];
+    byId("td-body").innerHTML = html.join("");
+  } catch (err) {
+    byId("td-title").textContent = `${name} · 加载失败`;
+    byId("td-body").innerHTML = `<p class="muted-text">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+async function refreshLogs() {
+  try {
+    const data = await api("/api/logs");
+    const logs = data.logs || [];
+    byId("nav-log-count").textContent = String(logs.length);
+    const list = byId("log-list");
+    list.innerHTML = logs.slice().reverse().map((row) => `
+      <div class="log-row">
+        <span class="log-time">${escapeHtml(row.time)}</span>
+        <span class="log-lvl" data-lvl="${escapeHtml(row.level)}">${escapeHtml(row.level)}</span>
+        <span>${escapeHtml(row.message)}</span>
+      </div>
+    `).join("") || '<div class="muted-text">暂无日志。</div>';
+  } catch {
+    // 静默忽略日志刷新错误
+  }
+}
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[ch]));
+}
+
+// 导航切换
+for (const btn of document.querySelectorAll(".nav-item")) {
+  btn.addEventListener("click", () => {
+    const tab = btn.dataset.tab;
+    for (const item of document.querySelectorAll(".nav-item")) {
+      item.classList.toggle("is-active", item.dataset.tab === tab);
+    }
+    for (const panel of document.querySelectorAll(".panel")) {
+      panel.classList.toggle("is-active", panel.id === `tab-${tab}`);
+    }
+    if (tab === "agents" && !cachedAgents.length) loadAgents();
+    if (tab === "tools" && !cachedTools.length) loadTools();
+    if (tab === "logs") refreshLogs();
+  });
+}
+
+// 主题切换
+byId("btn-theme-toggle").addEventListener("click", () => {
+  const root = document.documentElement;
+  const isDark = root.dataset.theme === "dark" || (!root.dataset.theme && matchMedia("(prefers-color-scheme: dark)").matches);
+  root.dataset.theme = isDark ? "light" : "dark";
+  localStorage.setItem("vcp-desktop-theme", root.dataset.theme);
+});
+const savedTheme = localStorage.getItem("vcp-desktop-theme");
+if (savedTheme === "light" || savedTheme === "dark") {
+  document.documentElement.dataset.theme = savedTheme;
+}
+
+// 总览控制按钮
+byId("btn-refresh-all").addEventListener("click", () => refreshState(false));
+byId("btn-svc-start").addEventListener("click", (e) => runButtonAction(e.currentTarget, () => api("/api/service/start", { method: "POST" }), "VCP MCP 服务已启动。"));
+byId("btn-svc-stop").addEventListener("click", (e) => runButtonAction(e.currentTarget, () => api("/api/service/stop", { method: "POST" }), "VCP MCP 服务已停止。"));
+byId("btn-svc-restart").addEventListener("click", (e) => runButtonAction(e.currentTarget, () => api("/api/service/restart", { method: "POST" }), "VCP MCP 服务已重启。"));
+byId("btn-funnel-on").addEventListener("click", (e) => runButtonAction(e.currentTarget, () => api("/api/funnel/on", { method: "POST" }), "Tailscale Funnel 已开启。"));
+byId("btn-funnel-off").addEventListener("click", (e) => runButtonAction(e.currentTarget, () => api("/api/funnel/off", { method: "POST" }), "已关闭当前挂载路径的 Funnel。"));
+
+const copyHandler = (e) => runButtonAction(e.currentTarget, () => api("/api/url/copy", { method: "POST" }), "完整 Gemini 连接地址已复制到剪贴板。");
+byId("btn-copy-url").addEventListener("click", copyHandler);
+byId("btn-copy-url-top").addEventListener("click", copyHandler);
+
+byId("btn-rotate-key").addEventListener("click", (e) => {
+  if (!confirm("确定要轮换 64 位端点密钥吗？轮换后旧的连接地址将立即失效，需要在 Gemini 网页端重新粘贴新地址。")) return;
+  runButtonAction(e.currentTarget, () => api("/api/key/rotate", { method: "POST" }), "已生成新密钥，请重新复制连接地址。");
+});
+
+// 配置表单
+byId("settings-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const btn = byId("btn-save-config");
+  await runButtonAction(btn, async () => {
+    const res = await api("/api/config", { method: "POST", body: JSON.stringify(readConfigPayload()) });
+    clearTokenInputs();
+    return res;
+  }, "配置已保存（端口或挂载路径改动需重启服务生效）。");
+});
+
+byId("btn-save-restart").addEventListener("click", async (e) => {
+  await runButtonAction(e.currentTarget, async () => {
+    await api("/api/config", { method: "POST", body: JSON.stringify(readConfigPayload()) });
+    clearTokenInputs();
+    return await api("/api/service/restart", { method: "POST" });
+  }, "配置已保存并重启 VCP MCP 服务。");
+});
+
+// 角色 & 工具
+byId("btn-reload-agents").addEventListener("click", () => loadAgents());
+let searchTimer;
+byId("tool-search").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(loadTools, 180);
+});
+byId("tool-type").addEventListener("change", () => loadTools());
+
+for (const btn of document.querySelectorAll("[data-preset]")) {
+  btn.addEventListener("click", () => {
+    if (btn.dataset.preset === "calc") {
+      byId("test-tool-name").value = "SciCalculator";
+      byId("test-tool-args").value = JSON.stringify({ expression: "sqrt(144) + 7" }, null, 2);
+    } else if (btn.dataset.preset === "onering") {
+      byId("test-tool-name").value = "AntigravityBridge";
+      byId("test-tool-args").value = JSON.stringify({ command: "list" }, null, 2);
+    }
+  });
+}
+
+byId("btn-run-tool-test").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  const toolName = byId("test-tool-name").value.trim();
+  let parsedArgs;
+  try {
+    parsedArgs = JSON.parse(byId("test-tool-args").value || "{}");
+  } catch {
+    toast("参数 JSON 格式无效，请检查语法。", "error");
+    return;
+  }
+  btn.disabled = true;
+  byId("test-tool-output").textContent = "正在通过 HumanTool 执行…";
+  try {
+    const res = await api("/api/tools/test", {
+      method: "POST",
+      body: JSON.stringify({ toolName, arguments: parsedArgs }),
+    });
+    byId("test-elapsed").textContent = `耗时 ${res.elapsedMs} ms`;
+    byId("test-tool-output").textContent = JSON.stringify(res.result, null, 2);
+    toast(`工具 ${toolName} 调用成功。`, "success");
+    await refreshLogs();
+  } catch (err) {
+    byId("test-tool-output").textContent = `调用失败：\n${err.message}`;
+    toast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// 日志操作
+byId("btn-refresh-logs").addEventListener("click", () => refreshLogs());
+byId("btn-clear-logs").addEventListener("click", async () => {
+  await api("/api/logs/clear", { method: "POST" });
+  await refreshLogs();
+  toast("日志已清空。", "success");
+});
+byId("btn-copy-logs").addEventListener("click", async () => {
+  const text = [...document.querySelectorAll(".log-row")].map((r) => r.textContent.replace(/\s+/g, " ").trim()).join("\n");
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("日志已复制到剪贴板。", "success");
+  } catch {
+    toast("剪贴板复制失败。", "error");
+  }
+});
+
+// 初始化加载与低频日志同步
+refreshState(true);
+refreshLogs();
+setInterval(() => {
+  if (!document.hidden) refreshLogs();
+}, 5000);

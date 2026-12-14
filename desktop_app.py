@@ -1,0 +1,112 @@
+"""VCP-Gemini-Bridge 桌面端控制设置中心启动器（Edge/Chrome 原生独立应用窗口模式）。"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import socket
+import subprocess
+import threading
+import time
+import webbrowser
+
+import uvicorn
+
+from desktop_server import DEFAULT_UI_PORT, DesktopBridgeManager, PROJECT_ROOT, build_desktop_app
+from vcp_config import default_state_dir
+
+
+DESKTOP_PROFILE_DIR = PROJECT_ROOT / ".desktop-profile"
+
+
+def _find_chromium_app_browser() -> Path | None:
+    """优先查找本机 Microsoft Edge 或 Google Chrome 用于无地址栏独立桌面窗口。"""
+    candidates = [
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _is_port_listening(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.4)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def open_desktop_window(url: str) -> None:
+    """以独立无地址栏桌面窗体打开控制中心；找不到 Edge/Chrome 时回退默认浏览器。"""
+    browser = _find_chromium_app_browser()
+    if browser:
+        DESKTOP_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(
+            [
+                str(browser),
+                f"--app={url}",
+                "--window-size=1160,780",
+                f"--user-data-dir={DESKTOP_PROFILE_DIR}",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+        return
+    webbrowser.open(url)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="VCP-Gemini-Bridge 桌面端控制设置中心")
+    parser.add_argument("--ui-port", type=int, default=DEFAULT_UI_PORT, help=f"控制中心本地端口（默认 {DEFAULT_UI_PORT}）")
+    parser.add_argument("--state-dir", type=Path, help="覆盖状态目录（默认 %%LOCALAPPDATA%%\\VCPGeminiBridge）")
+    parser.add_argument("--no-window", action="store_true", help="仅运行本地控制后端，不自动弹出桌面窗口")
+    args = parser.parse_args(argv)
+
+    url = f"http://127.0.0.1:{args.ui_port}/"
+    if _is_port_listening(args.ui_port):
+        if not args.no_window:
+            open_desktop_window(url)
+        return 0
+
+    state_dir = args.state_dir or default_state_dir()
+    manager = DesktopBridgeManager(state_dir=state_dir)
+    app, _ = build_desktop_app(manager, ui_port=args.ui_port)
+
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=args.ui_port,
+        access_log=False,
+        log_level="warning",
+        proxy_headers=False,
+        ws="none",
+    )
+    server = uvicorn.Server(config)
+
+    if not args.no_window:
+        def _launch_when_ready() -> None:
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                if _is_port_listening(args.ui_port):
+                    open_desktop_window(url)
+                    return
+                time.sleep(0.15)
+
+        threading.Thread(target=_launch_when_ready, daemon=True).start()
+
+    server.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
