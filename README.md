@@ -1,6 +1,6 @@
 # VCP-Gemini-Bridge
 
-基于 `Gemini-Bridge-Tailscale` 的 Streamable HTTP MCP + Tailscale Funnel 架构，结合 `vcp-agent-studio` 的 VCP 接入方式，为 **网页端 Gemini**（`https://gemini.google.com/`「已连接的应用 / 连接器 → 添加自定义应用」）提供本机 **VCPToolBox** 全生态接入。
+基于 [Gemini-Bridge-Tailscale](https://github.com/Finch0714/Gemini-Bridge-Tailscale) 的 Streamable HTTP MCP + Tailscale Funnel 架构，结合 [vcp-agent-studio](https://github.com/atmyrx/vcp-agent-studio) 的 VCP 接入方式，为 **网页端 Gemini**（`https://gemini.google.com/`「已连接的应用 / 连接器 → 添加自定义应用」）提供本机 [VCPToolBox](https://github.com/lioensky/VCPToolBox) 全生态接入。
 
 ```text
 Gemini 网页 → Google 云端 → Tailscale Funnel (HTTPS 443 /vcp) → 本机 VCP MCP 服务 (127.0.0.1) → VCPToolBox (6005 / 6007)
@@ -98,3 +98,32 @@ $ExtensionId = '<替换为32位扩展ID>'
 3. 本机 `vcp-agent-studio` 既有配置：`~/.vcp/vcp-studio-secrets.json` 与 `~/.gemini/config/plugins/vcp-agent-studio/agents/registry.json`
 
 - 轮换连接地址：停止服务后删除 `%LOCALAPPDATA%\VCPGeminiBridge\endpoint.key`，重启再复制即可。
+
+---
+
+## 五、项目结构
+
+| 路径 | 说明 |
+| --- | --- |
+| `server.py` | Streamable HTTP MCP 服务端、双路径（`/mcp/<key>` 与 `/vcp/mcp/<key>`）安全网关与 13 个核心 VCP 工具 |
+| `vcp_config.py`、`vcp_client.py` | 配置只读合并、SSRF 端点白名单校验、Agent 人设清洗、插件扫描及 VCP 异步客户端 |
+| `desktop_app.py`、`desktop_server.py`、`desktop_ui/` | 本地桌面端控制设置中心（`127.0.0.1:18771`）与无地址栏独立桌面窗体入口 |
+| `extension/` | Chrome / Edge / Helium 浏览器管理扩展与 Gemini 网页自动确认脚本（见 [INSTALL.md](extension/INSTALL.md)） |
+| `native/` | Windows Native Messaging 宿主与注册脚本（见 [USAGE.md](native/USAGE.md)） |
+| `start-vcp-bridge.bat`、`stop-vcp-bridge.bat`、`tailscale-proxy.ps1`、`VCP-Gemini控制中心.vbs` | Windows 一键启停与桌面快捷启动脚本 |
+| `tests/test_bridge.py` | 配置、客户端、MCP 安全网关、Native Host 与桌面控制台单元测试 |
+
+---
+
+## 六、参考项目与致谢（References & Credits）
+
+本项目的架构设计与生态对接站在了以下优秀开源项目的基础上，特此列出出处并向各位原作者致谢：
+
+| 项目 | 作者 / 维护者 | 许可证 | 本项目参考与对接内容 |
+| --- | --- | --- | --- |
+| [Finch0714/Gemini-Bridge-Tailscale](https://github.com/Finch0714/Gemini-Bridge-Tailscale) | `Finch0714` | — | 核心架构参考：Streamable HTTP MCP + Tailscale Funnel 公网转发方案、64 位随机路径密钥与 `SecretEndpoint`（Host/Origin 校验、恒定时间比对、HMAC 本地控制口）安全网关设计、Chrome/Edge/Helium 浏览器管理扩展框架、Windows Native Messaging 宿主（`host.py` / `launcher.cs` / `register.ps1`）及代理启停脚本。本项目在其基础上扩展了 `/vcp` 子路径共存挂载、桌面端控制设置中心，并将后端工具集替换为 VCP 生态。 |
+| **Gemini Bridge** (`v0.1.9`) | `Sword-New-New` | MIT | `extension/consent_detector.js` 参考并改编自 Gemini Bridge v0.1.9 的网页原生确认卡识别与安全防护逻辑，保留原 MIT 许可证声明（详见 [extension/LICENSE.Gemini-Bridge](extension/LICENSE.Gemini-Bridge)）。 |
+| [atmyrx/vcp-agent-studio](https://github.com/atmyrx/vcp-agent-studio) | 冬竹子（翔） (`atmyrx`) | MIT | VCP 桥接协议与接入范式参考：只读继承 `~/.vcp/vcp-studio-secrets.json` 与 `agents/registry.json` 配置、Agent 人设清洗（剔除 VCPChat 专属 HTML 标签与工具块）、双轨记忆召回（优先 `AntigravityBridge.recall` 原生 RAG，回退 `/v1/memory/search` 及 `metaThinking` 作用域重试）、`DailyNote` / `OneRing` / `ProjectForge` / `ToolCallRecordQuery` 调用约定及 SSRF 端点白名单校验思路。 |
+| [lioensky/VCPToolBox](https://github.com/lioensky/VCPToolBox) & [lioensky/VCPChat](https://github.com/lioensky/VCPChat) | `lioensky` | CC BY-NC-SA 4.0 | 底层生态底座：长期向量记忆引擎（RiverMemo / RAGDiaryPlugin）、跨端短期流水（OneRingMemo）、V 工程（ProjectForge）、HumanTool 工具执行框架、DailyNote 日记与全部插件能力均源自 VCP 官方项目。 |
+
+> **边界与声明**：本项目仅为独立运行的外部 MCP 桥接层与桌面/浏览器控制端，**不包含也不修改** VCPToolBox、VCPChat、vcp-agent-studio 或 Gemini-Bridge-Tailscale 的核心源码；各第三方参考组件仍受其各自原开源许可证约束。
