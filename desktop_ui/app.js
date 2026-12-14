@@ -11,6 +11,7 @@ let selectedToolName = "";
 let activeTabName = "overview";
 let activeLogSource = "all";
 let lastCallLogs = [];
+let lastKnownTcrTotal = 0;
 const expandedLogIds = new Set();
 
 function toast(text, tone = "info") {
@@ -377,21 +378,26 @@ function renderCallLogItem(row, index) {
   `;
 }
 
-async function refreshLogs() {
+async function refreshLogs(silent = true) {
   try {
     const search = encodeURIComponent(byId("log-search")?.value.trim() || "");
     const status = encodeURIComponent(byId("log-status")?.value || "all");
     const limit = encodeURIComponent(byId("log-limit")?.value || "100");
-    const src = encodeURIComponent(activeLogSource || "all");
-    const data = await api(`/api/call-logs?source=${src}&status=${status}&search=${search}&limit=${limit}`);
+    const src = activeLogSource || "all";
+    const data = await api(`/api/call-logs?source=${encodeURIComponent(src)}&status=${status}&search=${search}&limit=${limit}`);
 
     const counts = data.counts || {};
-    const totalBadge = (counts.mcp || 0) + (counts.console || 0) + (counts.tcr || 0);
-    byId("nav-log-count").textContent = String(totalBadge);
-    if (byId("cnt-all")) byId("cnt-all").textContent = String(totalBadge);
-    if (byId("cnt-tcr")) byId("cnt-tcr").textContent = String(counts.tcrTotal || counts.tcr || 0);
-    if (byId("cnt-mcp")) byId("cnt-mcp").textContent = String(counts.mcp || 0);
-    if (byId("cnt-console")) byId("cnt-console").textContent = String(counts.console || 0);
+    if (src === "all" || src === "tcr") {
+      lastKnownTcrTotal = Number(counts.tcrTotal || counts.tcr || 0);
+    }
+    const mcpCnt = Number(counts.mcp || 0);
+    const conCnt = Number(counts.console || 0);
+    const allTotal = mcpCnt + conCnt + lastKnownTcrTotal;
+    byId("nav-log-count").textContent = String(allTotal);
+    if (byId("cnt-all")) byId("cnt-all").textContent = String(allTotal);
+    if (byId("cnt-tcr")) byId("cnt-tcr").textContent = String(lastKnownTcrTotal);
+    if (byId("cnt-mcp")) byId("cnt-mcp").textContent = String(mcpCnt);
+    if (byId("cnt-console")) byId("cnt-console").textContent = String(conCnt);
 
     const hintEl = byId("log-tcr-hint");
     if (hintEl) {
@@ -403,11 +409,14 @@ async function refreshLogs() {
       }
     }
 
-    lastCallLogs = data.logs || [];
+    lastCallLogs = Array.isArray(data.logs) ? data.logs : [];
     const list = byId("log-list");
     list.innerHTML = lastCallLogs.map((row, idx) => renderCallLogItem(row, idx)).join("") || '<div class="muted-text">暂无符合条件的调用日志。</div>';
-  } catch {
-    // 静默忽略后台日志刷新错误
+  } catch (err) {
+    if (!silent) {
+      byId("log-list").innerHTML = `<div class="muted-text">加载调用日志失败：${escapeHtml(err.message)}</div>`;
+      toast(`加载日志失败：${err.message}`, "error");
+    }
   }
 }
 
@@ -430,7 +439,7 @@ for (const btn of document.querySelectorAll(".nav-item")) {
     }
     if (tab === "agents" && !cachedAgents.length) loadAgents();
     if (tab === "tools" && !cachedTools.length) loadTools();
-    if (tab === "logs") refreshLogs();
+    if (tab === "logs") refreshLogs(false);
   });
 }
 
@@ -539,17 +548,17 @@ for (const tabBtn of document.querySelectorAll(".source-tab")) {
     for (const b of document.querySelectorAll(".source-tab")) {
       b.classList.toggle("is-active", b === tabBtn);
     }
-    refreshLogs();
+    refreshLogs(false);
   });
 }
 
 let logSearchTimer;
 byId("log-search").addEventListener("input", () => {
   clearTimeout(logSearchTimer);
-  logSearchTimer = setTimeout(refreshLogs, 220);
+  logSearchTimer = setTimeout(() => refreshLogs(false), 220);
 });
-byId("log-status").addEventListener("change", () => refreshLogs());
-byId("log-limit").addEventListener("change", () => refreshLogs());
+byId("log-status").addEventListener("change", () => refreshLogs(false));
+byId("log-limit").addEventListener("change", () => refreshLogs(false));
 
 byId("log-list").addEventListener("click", async (event) => {
   const copyBtn = event.target.closest(".btn-copy-one");
@@ -581,7 +590,7 @@ byId("log-list").addEventListener("click", async (event) => {
   list.innerHTML = lastCallLogs.map((row, idx) => renderCallLogItem(row, idx)).join("");
 });
 
-byId("btn-refresh-logs").addEventListener("click", () => refreshLogs());
+byId("btn-refresh-logs").addEventListener("click", () => refreshLogs(false));
 byId("btn-clear-logs").addEventListener("click", async () => {
   await api("/api/logs/clear", {
     method: "POST",

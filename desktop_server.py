@@ -572,6 +572,8 @@ class DesktopBridgeManager:
         ts_host = await run_in_threadpool(_ts_hostname, _find_tailscale_exe())
         args = [
             str(PYTHON_EXE),
+            "-X",
+            "utf8",
             "-E",
             "-s",
             "-B",

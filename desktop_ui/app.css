@@ -173,7 +173,7 @@ html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text);
 
 .split-layout { display: grid; grid-template-columns: 360px 1fr; gap: 16px; align-items: start; }
 .agent-grid { display: flex; flex-direction: column; gap: 8px; max-height: calc(100vh - 150px); overflow-y: auto; padding-right: 4px; }
-.agent-item, .tool-item { padding: 11px 13px; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--surface); cursor: pointer; transition: border-color 130ms ease, background-color 130ms ease; }
+.agent-item, .tool-item { flex-shrink: 0; padding: 11px 13px; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--surface); cursor: pointer; transition: border-color 130ms ease, background-color 130ms ease; }
 .agent-item:hover, .tool-item:hover { border-color: var(--accent-border); background: var(--surface-subtle); }
 .agent-item.is-selected, .tool-item.is-selected { border-color: var(--accent); background: var(--accent-soft); }
 .item-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 650; }
@@ -203,11 +203,11 @@ html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text);
 .tcr-hint { margin-top: 8px; padding: 7px 10px; border-radius: var(--radius-md); background: var(--warn-bg); color: var(--warn-text); font-size: 12px; }
 
 .log-card { padding: 10px; }
-.log-list { display: flex; flex-direction: column; gap: 6px; max-height: calc(100vh - 285px); overflow-y: auto; font-size: 12.5px; }
-.log-item { border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle); overflow: hidden; }
+.log-list { display: flex; flex-direction: column; gap: 6px; max-height: calc(100vh - 285px); min-height: 220px; overflow-y: auto; font-size: 12.5px; }
+.log-item { flex: 0 0 auto; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle); overflow: hidden; }
 .log-item.has-detail .log-summary { cursor: pointer; }
 .log-item.has-detail .log-summary:hover { background: var(--surface); }
-.log-summary { display: grid; grid-template-columns: 112px 84px 66px 190px 64px 1fr; gap: 8px; align-items: center; padding: 7px 10px; }
+.log-summary { display: grid; grid-template-columns: 112px 84px 66px 190px 64px 1fr; gap: 8px; align-items: center; min-height: 34px; padding: 7px 10px; }
 .log-time { color: var(--text-muted); font-size: 11.5px; white-space: nowrap; }
 .log-src { display: inline-flex; align-items: center; justify-content: center; padding: 1px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); background: var(--surface); color: var(--text-secondary); white-space: nowrap; }
 .log-src[data-src="mcp"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
