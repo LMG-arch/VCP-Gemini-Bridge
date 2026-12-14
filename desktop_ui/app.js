@@ -8,6 +8,10 @@ let cachedAgents = [];
 let cachedTools = [];
 let selectedAgentName = "";
 let selectedToolName = "";
+let activeTabName = "overview";
+let activeLogSource = "all";
+let lastCallLogs = [];
+const expandedLogIds = new Set();
 
 function toast(text, tone = "info") {
   const container = byId("toast-container");
@@ -310,21 +314,100 @@ async function selectTool(name) {
   }
 }
 
+function formatJsonBlock(val) {
+  if (val === null || val === undefined || val === "") return "";
+  if (typeof val === "string") return val;
+  try {
+    return JSON.stringify(val, null, 2);
+  } catch {
+    return String(val);
+  }
+}
+
+function renderCallLogItem(row, index) {
+  const rowKey = row.id || `row-${index}`;
+  const hasDetail = row.arguments !== null && row.arguments !== undefined
+    || row.result !== null && row.result !== undefined
+    || Boolean(row.error)
+    || Boolean(row.recordId);
+  const isExpanded = expandedLogIds.has(rowKey);
+  const durText = typeof row.durationMs === "number" ? `${row.durationMs} ms` : "—";
+  const statusLabel = row.status === "success" ? "成功" : (row.status === "failure" ? "失败" : (row.status === "running" ? "运行中" : row.level));
+  const summaryParts = [];
+  if (row.caller && row.source !== "console") summaryParts.push(`[${row.caller}]`);
+  if (row.summary) summaryParts.push(row.summary);
+  if (row.recordId && !String(row.summary || "").includes(row.recordId)) summaryParts.push(row.recordId);
+
+  let detailHtml = "";
+  if (hasDetail && isExpanded) {
+    const argsText = formatJsonBlock(row.arguments);
+    const resultText = row.error ? `错误：${row.error}\n${formatJsonBlock(row.result)}` : formatJsonBlock(row.result);
+    detailHtml = `
+      <div class="log-detail">
+        <div class="log-detail-meta">
+          <span class="mono">调用方：${escapeHtml(row.caller || "—")}${row.recordId ? ` · 记录号：${escapeHtml(row.recordId)}` : ""}</span>
+          <button type="button" class="btn btn-secondary btn-sm btn-copy-one" data-idx="${index}">复制本条 JSON</button>
+        </div>
+        <div class="log-detail-grid">
+          <div class="log-detail-box">
+            <h5>入参 (arguments)</h5>
+            <pre class="mono">${escapeHtml(argsText || "(无)")}</pre>
+          </div>
+          <div class="log-detail-box">
+            <h5>返回值 / 错误 (result)</h5>
+            <pre class="mono">${escapeHtml(resultText || "(无)")}</pre>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="log-item ${hasDetail ? "has-detail" : ""}" data-log-key="${escapeHtml(rowKey)}" data-idx="${index}">
+      <div class="log-summary" title="${hasDetail ? "点击展开/收起调用详情" : ""}">
+        <span class="log-time mono">${escapeHtml(row.time || "—")}</span>
+        <span class="log-src" data-src="${escapeHtml(row.source || "console")}">${escapeHtml(row.sourceLabel || row.source || "日志")}</span>
+        <span class="log-lvl" data-lvl="${escapeHtml(row.level || "info")}">${escapeHtml(statusLabel)}</span>
+        <span class="log-tool mono">${escapeHtml(row.toolName || "—")}</span>
+        <span class="log-dur mono">${escapeHtml(durText)}</span>
+        <span class="log-msg">${escapeHtml(summaryParts.join(" · ") || "—")}</span>
+      </div>
+      ${detailHtml}
+    </div>
+  `;
+}
+
 async function refreshLogs() {
   try {
-    const data = await api("/api/logs");
-    const logs = data.logs || [];
-    byId("nav-log-count").textContent = String(logs.length);
+    const search = encodeURIComponent(byId("log-search")?.value.trim() || "");
+    const status = encodeURIComponent(byId("log-status")?.value || "all");
+    const limit = encodeURIComponent(byId("log-limit")?.value || "100");
+    const src = encodeURIComponent(activeLogSource || "all");
+    const data = await api(`/api/call-logs?source=${src}&status=${status}&search=${search}&limit=${limit}`);
+
+    const counts = data.counts || {};
+    const totalBadge = (counts.mcp || 0) + (counts.console || 0) + (counts.tcr || 0);
+    byId("nav-log-count").textContent = String(totalBadge);
+    if (byId("cnt-all")) byId("cnt-all").textContent = String(totalBadge);
+    if (byId("cnt-tcr")) byId("cnt-tcr").textContent = String(counts.tcrTotal || counts.tcr || 0);
+    if (byId("cnt-mcp")) byId("cnt-mcp").textContent = String(counts.mcp || 0);
+    if (byId("cnt-console")) byId("cnt-console").textContent = String(counts.console || 0);
+
+    const hintEl = byId("log-tcr-hint");
+    if (hintEl) {
+      if (data.tcrError) {
+        hintEl.hidden = false;
+        hintEl.textContent = `VCPToolBox TCR 审计暂不可用（${data.tcrError}），当前展示本地 MCP 与控制台日志。`;
+      } else {
+        hintEl.hidden = true;
+      }
+    }
+
+    lastCallLogs = data.logs || [];
     const list = byId("log-list");
-    list.innerHTML = logs.slice().reverse().map((row) => `
-      <div class="log-row">
-        <span class="log-time">${escapeHtml(row.time)}</span>
-        <span class="log-lvl" data-lvl="${escapeHtml(row.level)}">${escapeHtml(row.level)}</span>
-        <span>${escapeHtml(row.message)}</span>
-      </div>
-    `).join("") || '<div class="muted-text">暂无日志。</div>';
+    list.innerHTML = lastCallLogs.map((row, idx) => renderCallLogItem(row, idx)).join("") || '<div class="muted-text">暂无符合条件的调用日志。</div>';
   } catch {
-    // 静默忽略日志刷新错误
+    // 静默忽略后台日志刷新错误
   }
 }
 
@@ -338,6 +421,7 @@ function escapeHtml(value) {
 for (const btn of document.querySelectorAll(".nav-item")) {
   btn.addEventListener("click", () => {
     const tab = btn.dataset.tab;
+    activeTabName = tab;
     for (const item of document.querySelectorAll(".nav-item")) {
       item.classList.toggle("is-active", item.dataset.tab === tab);
     }
@@ -448,18 +532,70 @@ byId("btn-run-tool-test").addEventListener("click", async (e) => {
   }
 });
 
-// 日志操作
+// 日志筛选、展开详情与操作
+for (const tabBtn of document.querySelectorAll(".source-tab")) {
+  tabBtn.addEventListener("click", () => {
+    activeLogSource = tabBtn.dataset.source || "all";
+    for (const b of document.querySelectorAll(".source-tab")) {
+      b.classList.toggle("is-active", b === tabBtn);
+    }
+    refreshLogs();
+  });
+}
+
+let logSearchTimer;
+byId("log-search").addEventListener("input", () => {
+  clearTimeout(logSearchTimer);
+  logSearchTimer = setTimeout(refreshLogs, 220);
+});
+byId("log-status").addEventListener("change", () => refreshLogs());
+byId("log-limit").addEventListener("change", () => refreshLogs());
+
+byId("log-list").addEventListener("click", async (event) => {
+  const copyBtn = event.target.closest(".btn-copy-one");
+  if (copyBtn) {
+    event.stopPropagation();
+    const row = lastCallLogs[Number(copyBtn.dataset.idx)];
+    if (row) {
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(row, null, 2));
+        toast("单条调用详情 JSON 已复制。", "success");
+      } catch {
+        toast("剪贴板复制失败。", "error");
+      }
+    }
+    return;
+  }
+  const summaryEl = event.target.closest(".log-summary");
+  if (!summaryEl) return;
+  const itemEl = summaryEl.closest(".log-item");
+  if (!itemEl || !itemEl.classList.contains("has-detail")) return;
+  const key = itemEl.dataset.logKey;
+  if (!key) return;
+  if (expandedLogIds.has(key)) {
+    expandedLogIds.delete(key);
+  } else {
+    expandedLogIds.add(key);
+  }
+  const list = byId("log-list");
+  list.innerHTML = lastCallLogs.map((row, idx) => renderCallLogItem(row, idx)).join("");
+});
+
 byId("btn-refresh-logs").addEventListener("click", () => refreshLogs());
 byId("btn-clear-logs").addEventListener("click", async () => {
-  await api("/api/logs/clear", { method: "POST" });
+  await api("/api/logs/clear", {
+    method: "POST",
+    body: JSON.stringify({ scope: "all_local", source: activeLogSource }),
+  });
+  expandedLogIds.clear();
   await refreshLogs();
-  toast("日志已清空。", "success");
+  toast("已清空本地控制台与 MCP 调用日志（VCPToolBox 数据库审计记录只读保留）。", "success");
 });
 byId("btn-copy-logs").addEventListener("click", async () => {
-  const text = [...document.querySelectorAll(".log-row")].map((r) => r.textContent.replace(/\s+/g, " ").trim()).join("\n");
+  const text = [...document.querySelectorAll(".log-summary")].map((r) => r.textContent.replace(/\s+/g, " ").trim()).join("\n");
   try {
     await navigator.clipboard.writeText(text);
-    toast("日志已复制到剪贴板。", "success");
+    toast("日志列表已复制到剪贴板。", "success");
   } catch {
     toast("剪贴板复制失败。", "error");
   }
@@ -469,5 +605,7 @@ byId("btn-copy-logs").addEventListener("click", async () => {
 refreshState(true);
 refreshLogs();
 setInterval(() => {
-  if (!document.hidden) refreshLogs();
+  if (!document.hidden && activeTabName === "logs" && byId("log-auto-refresh")?.checked) {
+    refreshLogs();
+  }
 }, 5000);

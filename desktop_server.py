@@ -46,6 +46,100 @@ def _now_time() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
 
+def _now_dt() -> datetime:
+    return datetime.now().astimezone()
+
+
+def _parse_ts(raw: str | None) -> float:
+    text = str(raw or "").strip()
+    if not text:
+        return 0.0
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _format_display_time(raw: str | None, fallback: str = "") -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return fallback or "--:--:--"
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone()
+        return dt.strftime("%m-%d %H:%M:%S")
+    except ValueError:
+        return fallback or text[:19]
+
+
+def _read_mcp_call_logs(state_dir: Path, *, max_read: int = 400) -> list[dict[str, Any]]:
+    """读取 server.py 写入的脱敏 Gemini MCP 调用审计记录（最新在后，内部再按时间戳统一排序）。"""
+    log_path = state_dir / mcp_server.CALL_LOG_FILE_NAME
+    try:
+        if not log_path.is_file() or log_path.is_symlink():
+            return []
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-max_read:]
+    except OSError:
+        return []
+    entries: list[dict[str, Any]] = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            entries.append(item)
+    return entries
+
+
+def _normalize_tcr_record(rec: dict[str, Any]) -> dict[str, Any]:
+    """将 VCPToolBox ToolCallRecordQuery 记录规范化为桌面控制中心统一日志条目。"""
+    status_val = str(rec.get("status") or ("success" if rec.get("success") else "failure"))
+    level = "success" if status_val == "success" else ("warn" if status_val == "running" else "error")
+    started = str(rec.get("startedAt") or rec.get("finishedAt") or "")
+    tool_name = str(rec.get("toolName") or "UnknownTool")
+    caller_parts = [p for p in [rec.get("callerSignature"), rec.get("callerType"), rec.get("sourceNode")] if p]
+    caller = " · ".join(str(p) for p in caller_parts) or "VCPToolBox"
+    call_content = rec.get("callContent")
+    args_val = call_content.get("arguments") if isinstance(call_content, dict) and "arguments" in call_content else call_content
+    return_val = rec.get("returnContent")
+    err_text = str(rec.get("errorText") or "").strip()
+
+    summary_parts = []
+    if isinstance(args_val, dict):
+        if args_val.get("command"):
+            summary_parts.append(f"cmd={args_val['command']}")
+        if args_val.get("maid"):
+            summary_parts.append(f"maid={args_val['maid']}")
+    if err_text:
+        summary_parts.append(err_text[:220])
+    elif status_val == "running":
+        summary_parts.append("执行中")
+    else:
+        summary_parts.append("执行成功")
+
+    return {
+        "id": str(rec.get("id") or ""),
+        "ts": started,
+        "time": _format_display_time(started),
+        "source": "tcr",
+        "sourceLabel": "VCP TCR",
+        "level": level,
+        "status": status_val,
+        "toolName": tool_name,
+        "caller": caller,
+        "durationMs": rec.get("durationMs"),
+        "recordId": str(rec.get("id") or ""),
+        "summary": " · ".join(summary_parts),
+        "arguments": mcp_server.redact_log_value(args_val) if args_val is not None else None,
+        "result": mcp_server.redact_log_value(return_val, max_str=3600) if return_val is not None else None,
+        "error": err_text or None,
+        "hasMultimodal": bool(rec.get("hasMultimodal")),
+    }
+
+
 def _find_tailscale_exe() -> Path | None:
     for var in ("ProgramW6432", "ProgramFiles"):
         base = os.environ.get(var)
@@ -153,17 +247,171 @@ class DesktopBridgeManager:
         self.log("info", "桌面控制设置中心已就绪。")
 
     def log(self, level: str, message: str) -> None:
+        now_dt = _now_dt()
         with self._lock:
-            self._logs.append({"time": _now_time(), "level": level, "message": str(message).strip()})
+            self._logs.append({
+                "id": f"con-{int(now_dt.timestamp() * 1000)}-{len(self._logs)}",
+                "ts": now_dt.isoformat(timespec="milliseconds"),
+                "time": now_dt.strftime("%H:%M:%S"),
+                "level": level,
+                "message": str(message).strip(),
+            })
 
-    def get_logs(self) -> list[dict[str, str]]:
+    def get_logs(self) -> list[dict[str, Any]]:
         with self._lock:
             return list(self._logs)
 
-    def clear_logs(self) -> None:
+    def clear_logs(self, scope: str = "console") -> None:
+        clean_scope = str(scope or "console").strip().lower()
         with self._lock:
-            self._logs.clear()
-            self._logs.append({"time": _now_time(), "level": "info", "message": "日志已清空。"})
+            if clean_scope in {"console", "all_local"}:
+                self._logs.clear()
+                now_dt = _now_dt()
+                self._logs.append({
+                    "id": f"con-{int(now_dt.timestamp() * 1000)}-0",
+                    "ts": now_dt.isoformat(timespec="milliseconds"),
+                    "time": now_dt.strftime("%H:%M:%S"),
+                    "level": "info",
+                    "message": "控制台日志已清空。",
+                })
+        if clean_scope in {"mcp", "all_local"}:
+            log_path = self.state_dir / mcp_server.CALL_LOG_FILE_NAME
+            try:
+                if log_path.exists() and not log_path.is_symlink():
+                    log_path.unlink()
+            except OSError:
+                pass
+
+    async def get_all_call_logs(
+        self,
+        *,
+        source: str = "all",
+        status: str = "all",
+        search: str = "",
+        limit: int = 100,
+        include_tcr: bool = True,
+    ) -> dict[str, Any]:
+        """聚合 Gemini MCP 调用明细、VCPToolBox 全量 TCR 审计与控制台/进程输出。"""
+        norm_source = str(source or "all").strip().lower()
+        if norm_source not in {"all", "mcp", "tcr", "console"}:
+            norm_source = "all"
+        norm_status = str(status or "all").strip().lower()
+        if norm_status not in {"all", "success", "failure", "running"}:
+            norm_status = "all"
+        clean_limit = max(10, min(200, int(limit or 100)))
+        clean_search = str(search or "").strip()
+
+        entries: list[dict[str, Any]] = []
+        counts = {"mcp": 0, "tcr": 0, "console": 0}
+        tcr_total = 0
+        tcr_error = ""
+
+        # 1. 本地 Gemini MCP 调用明细
+        mcp_items = _read_mcp_call_logs(self.state_dir, max_read=400)
+        for item in mcp_items:
+            ts_str = str(item.get("ts") or "")
+            normalized = {
+                "id": str(item.get("id") or ""),
+                "ts": ts_str,
+                "time": _format_display_time(ts_str, str(item.get("time") or "")),
+                "source": "mcp",
+                "sourceLabel": "Gemini MCP",
+                "level": str(item.get("level") or ("success" if item.get("status") == "success" else "error")),
+                "status": str(item.get("status") or "success"),
+                "toolName": str(item.get("toolName") or item.get("rawTool") or "mcp_tool"),
+                "caller": str(item.get("caller") or "GeminiWeb"),
+                "durationMs": item.get("durationMs"),
+                "recordId": str(item.get("recordId") or ""),
+                "summary": str(item.get("summary") or ""),
+                "arguments": item.get("arguments"),
+                "result": item.get("result"),
+                "error": item.get("error"),
+            }
+            counts["mcp"] += 1
+            if norm_source in {"all", "mcp"}:
+                entries.append(normalized)
+
+        # 2. VCPToolBox 全量 TCR 调用实况
+        if include_tcr and norm_source in {"all", "tcr"}:
+            try:
+                client = self._build_vcp_client()
+                tcr_limit = min(100, clean_limit)
+                raw_tcr = await client.query_tool_call_records(
+                    status=norm_status,
+                    search=clean_search,
+                    limit=tcr_limit,
+                    detail=True,
+                )
+                if isinstance(raw_tcr, dict) and isinstance(raw_tcr.get("records"), list):
+                    tcr_total = int(raw_tcr.get("total") or len(raw_tcr["records"]))
+                    for rec in raw_tcr["records"]:
+                        if isinstance(rec, dict):
+                            counts["tcr"] += 1
+                            entries.append(_normalize_tcr_record(rec))
+                elif isinstance(raw_tcr, dict) and raw_tcr.get("error"):
+                    tcr_error = str(raw_tcr["error"])
+            except (ConfigError, VcpClientError) as exc:
+                tcr_error = str(exc)
+
+        # 3. 控制中心操作日志与托管 MCP 子进程输出
+        console_rows = self.get_logs()
+        for row in console_rows:
+            msg = str(row.get("message") or "")
+            is_mcp_proc = msg.startswith("[MCP] ")
+            ts_str = str(row.get("ts") or "")
+            lvl = str(row.get("level") or "info")
+            row_status = "failure" if lvl == "error" else ("success" if lvl == "success" else "info")
+            counts["console"] += 1
+            if norm_source in {"all", "console"}:
+                entries.append({
+                    "id": str(row.get("id") or ""),
+                    "ts": ts_str,
+                    "time": _format_display_time(ts_str, str(row.get("time") or "")),
+                    "source": "console",
+                    "sourceLabel": "MCP 进程" if is_mcp_proc else "控制台",
+                    "level": lvl,
+                    "status": row_status,
+                    "toolName": "MCP 子进程输出" if is_mcp_proc else "控制中心",
+                    "caller": "DesktopConsole",
+                    "durationMs": None,
+                    "recordId": "",
+                    "summary": msg[6:] if is_mcp_proc else msg,
+                    "arguments": None,
+                    "result": None,
+                    "error": msg if lvl == "error" else None,
+                })
+
+        # 按 status / search 统一过滤并按时间戳倒序排列
+        kw = clean_search.lower()
+        filtered: list[dict[str, Any]] = []
+        for entry in entries:
+            if norm_status != "all" and entry["status"] != norm_status:
+                continue
+            if kw:
+                hay = " ".join([
+                    str(entry.get("toolName") or ""),
+                    str(entry.get("caller") or ""),
+                    str(entry.get("recordId") or ""),
+                    str(entry.get("summary") or ""),
+                    str(entry.get("error") or ""),
+                ]).lower()
+                if kw not in hay:
+                    continue
+            filtered.append(entry)
+
+        filtered.sort(key=lambda item: _parse_ts(item.get("ts")), reverse=True)
+        return {
+            "ok": True,
+            "logs": filtered[:clean_limit],
+            "counts": {
+                "total": len(filtered),
+                "mcp": counts["mcp"],
+                "tcr": counts["tcr"],
+                "tcrTotal": tcr_total,
+                "console": counts["console"],
+            },
+            "tcrError": tcr_error or None,
+        }
 
     def _current_config(self) -> dict[str, Any]:
         return load_local_bridge_config(self.state_dir)
@@ -305,7 +553,7 @@ class DesktopBridgeManager:
             "tailscale": ts,
             "vcp": vcp_info,
             "config": cfg,
-            "logsCount": len(self._logs),
+            "logsCount": len(self._logs) + len(_read_mcp_call_logs(self.state_dir, max_read=400)),
         }
 
     async def start_service(self) -> dict[str, Any]:
@@ -649,10 +897,36 @@ def build_desktop_app(
     async def api_logs(request: Request) -> Response:
         return await api_wrapper(request, lambda _req: _async_val({"ok": True, "logs": manager.get_logs()}))
 
+    async def api_call_logs(request: Request) -> Response:
+        async def handle(req: Request) -> dict[str, Any]:
+            source = req.query_params.get("source", "all")
+            status = req.query_params.get("status", "all")
+            search = req.query_params.get("search", "")
+            limit_raw = req.query_params.get("limit", "100")
+            try:
+                limit_val = int(limit_raw)
+            except ValueError:
+                limit_val = 100
+            include_tcr = req.query_params.get("includeTcr", "true").lower() != "false"
+            return await manager.get_all_call_logs(
+                source=source,
+                status=status,
+                search=search,
+                limit=limit_val,
+                include_tcr=include_tcr,
+            )
+        return await api_wrapper(request, handle)
+
     async def api_logs_clear(request: Request) -> Response:
-        async def handle(_req: Request) -> dict[str, Any]:
-            manager.clear_logs()
-            return {"ok": True, "logs": manager.get_logs()}
+        async def handle(req: Request) -> dict[str, Any]:
+            body = await _read_json(req)
+            scope = str(body.get("scope", "all_local"))
+            manager.clear_logs(scope=scope)
+            return await manager.get_all_call_logs(
+                source=str(body.get("source", "all")),
+                status=str(body.get("status", "all")),
+                search=str(body.get("search", "")),
+            )
         return await api_wrapper(request, handle)
 
     async def _async_val(val: dict[str, Any]) -> dict[str, Any]:
@@ -676,6 +950,7 @@ def build_desktop_app(
         Route("/api/tools/test", api_tool_test, methods=["POST"]),
         Route("/api/tools/{tool_name:str}", api_tool_detail, methods=["GET"]),
         Route("/api/logs", api_logs, methods=["GET"]),
+        Route("/api/call-logs", api_call_logs, methods=["GET"]),
         Route("/api/logs/clear", api_logs_clear, methods=["POST"]),
     ]
     return Starlette(routes=routes), token

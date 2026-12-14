@@ -122,7 +122,7 @@
             </div>
             <div class="health-tile" id="tile-pf" data-ok="unknown">
               <span class="tile-title">ProjectForge (V工程)</span>
-              <span class="tile-desc">VCPChat 分布式工程同库</span>
+              <span class="tile-desc">需保持 VCPChat 客户端在线</span>
               <span class="tile-state">检测中</span>
             </div>
           </div>
@@ -318,17 +318,45 @@
       <section class="panel" id="tab-logs">
         <header class="panel-header">
           <div>
-            <h2>运行日志</h2>
-            <p class="panel-sub">展示本桌面控制中心操作日志与托管 MCP 子进程的实时输出。</p>
+            <h2>运行与全量调用日志</h2>
+            <p class="panel-sub">统一汇聚 Gemini MCP 调用明细、VCPToolBox 全量工具审计（TCR）以及桌面控制中心与子进程输出。</p>
           </div>
           <div class="btn-row">
+            <label class="check-row"><input id="log-auto-refresh" type="checkbox" checked> 每 5 秒自动刷新</label>
             <button id="btn-refresh-logs" class="btn btn-secondary" type="button">刷新</button>
-            <button id="btn-copy-logs" class="btn btn-secondary" type="button">复制日志</button>
-            <button id="btn-clear-logs" class="btn btn-danger-outline" type="button">清空日志</button>
+            <button id="btn-copy-logs" class="btn btn-secondary" type="button">复制列表</button>
+            <button id="btn-clear-logs" class="btn btn-danger-outline" type="button">清空本地日志</button>
           </div>
         </header>
+
+        <article class="card log-toolbar-card">
+          <div class="log-toolbar">
+            <div class="source-tabs" id="log-source-tabs">
+              <button type="button" class="source-tab is-active" data-source="all">全部 <span class="tab-cnt" id="cnt-all">0</span></button>
+              <button type="button" class="source-tab" data-source="tcr">VCP 全量审计 (TCR) <span class="tab-cnt" id="cnt-tcr">0</span></button>
+              <button type="button" class="source-tab" data-source="mcp">Gemini MCP 调用 <span class="tab-cnt" id="cnt-mcp">0</span></button>
+              <button type="button" class="source-tab" data-source="console">控制台与进程 <span class="tab-cnt" id="cnt-console">0</span></button>
+            </div>
+            <div class="log-filters">
+              <input id="log-search" type="search" class="input input-sm" placeholder="筛选工具名 / tcr-ID / 调用者 / 关键字…">
+              <select id="log-status" class="input select-sm">
+                <option value="all">全部状态</option>
+                <option value="success">仅成功</option>
+                <option value="failure">仅失败</option>
+                <option value="running">运行中</option>
+              </select>
+              <select id="log-limit" class="input select-xs">
+                <option value="50">50 条</option>
+                <option value="100" selected>100 条</option>
+                <option value="200">200 条</option>
+              </select>
+            </div>
+          </div>
+          <div id="log-tcr-hint" class="tcr-hint" hidden></div>
+        </article>
+
         <article class="card log-card">
-          <div class="log-list mono" id="log-list"></div>
+          <div class="log-list" id="log-list"></div>
         </article>
       </section>
     </main>

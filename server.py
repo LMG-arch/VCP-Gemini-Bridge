@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 from functools import wraps
 import hmac
+import json
 import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
+import threading
+import time
 from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
@@ -34,6 +39,12 @@ HOST_FORMAT = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net", 
 MOUNT_PATH_FORMAT = re.compile(r"(?:/[a-z0-9_-]{1,32})*")
 BODY_LIMIT = 2 * 1024 * 1024
 MAX_SAFE_DICT_CHARS = 48_000
+CALL_LOG_FILE_NAME = "mcp-call-logs.jsonl"
+CALL_LOG_MAX_BYTES = 2 * 1024 * 1024
+CALL_LOG_KEEP_LINES = 1000
+SENSITIVE_KEY_RE = re.compile(r"(token|secret|password|passwd|api_?key|authorization|endpoint\.?key)", re.I)
+TCR_ID_RE = re.compile(r"\btcr-[A-Za-z0-9_-]+\b")
+_LOG_WRITE_LOCK = threading.Lock()
 Limit = Annotated[int, Field(ge=1, le=100)]
 
 
@@ -61,6 +72,98 @@ def build_public_url(host: str | None, port: int, mount_path: str, key: bytes) -
     """生成用于 Gemini 自定义应用的完整 Streamable HTTP MCP URL。"""
     origin = f"https://{host}" if host else f"http://127.0.0.1:{port}"
     return f"{origin}{mount_path}/mcp/{key.decode('ascii')}"
+
+
+def redact_log_value(value: Any, *, max_str: int = 1200, depth: int = 0) -> Any:
+    """递归脱敏入参/返回值中的密钥字段并限制单值体积。"""
+    if depth >= 5:
+        return "…"
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= 40:
+                cleaned["__truncated__"] = f"共 {len(value)} 项"
+                break
+            key_str = str(k)
+            if SENSITIVE_KEY_RE.search(key_str):
+                cleaned[key_str] = "[REDACTED]"
+            else:
+                cleaned[key_str] = redact_log_value(v, max_str=max_str, depth=depth + 1)
+        return cleaned
+    if isinstance(value, list):
+        items = [redact_log_value(item, max_str=max_str, depth=depth + 1) for item in value[:25]]
+        if len(value) > 25:
+            items.append(f"... 共 {len(value)} 项")
+        return items
+    if isinstance(value, str):
+        return value if len(value) <= max_str else f"{value[:max_str]}…(共{len(value)}字)"
+    return value
+
+
+def _extract_record_id(data: Any) -> str:
+    """从返回结构中提取首个 tool_call_record_id / tcr-... 编号。"""
+    if isinstance(data, dict):
+        direct = data.get("tool_call_record_id")
+        if isinstance(direct, str) and direct.strip():
+            return direct.strip()
+        for v in data.values():
+            found = _extract_record_id(v)
+            if found:
+                return found
+    elif isinstance(data, list):
+        for item in data[:10]:
+            found = _extract_record_id(item)
+            if found:
+                return found
+    elif isinstance(data, str):
+        m = TCR_ID_RE.search(data)
+        if m:
+            return m.group(0)
+    return ""
+
+
+def _summarize_mcp_call(func_name: str, kwargs: dict[str, Any], result: Any, error_msg: str) -> tuple[str, str]:
+    """提炼工具显示名与单行摘要文本。"""
+    display_name = func_name
+    target_hint = ""
+    if func_name == "vcp_call_tool" and kwargs.get("tool_name"):
+        target_hint = str(kwargs["tool_name"])
+        display_name = f"vcp_call_tool → {target_hint}"
+    elif func_name == "vcp_projectforge" and kwargs.get("command"):
+        target_hint = str(kwargs["command"])
+        display_name = f"vcp_projectforge.{target_hint}"
+    elif kwargs.get("agent_name"):
+        target_hint = f"Agent={kwargs['agent_name']}"
+    elif kwargs.get("tool_name"):
+        target_hint = str(kwargs["tool_name"])
+
+    if error_msg:
+        return display_name, error_msg[:300]
+    if target_hint:
+        return display_name, f"{target_hint} 执行完成"
+    if isinstance(result, dict):
+        if "total" in result:
+            return display_name, f"返回 {result.get('total')} 条"
+        if "agentCount" in result:
+            return display_name, f"探活成功（{result.get('agentCount')} 角色）"
+    return display_name, "执行完成"
+
+
+def append_mcp_call_log(state_dir: Path, entry: dict[str, Any]) -> None:
+    """线程安全地追加脱敏后的 MCP 工具调用审计记录（超过阈值自动滚动）。"""
+    log_path = state_dir / CALL_LOG_FILE_NAME
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    try:
+        with _LOG_WRITE_LOCK:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            if log_path.exists() and not log_path.is_symlink() and log_path.stat().st_size > CALL_LOG_MAX_BYTES:
+                tail_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-CALL_LOG_KEEP_LINES:]
+                log_path.write_text("\n".join(tail_lines) + ("\n" if tail_lines else ""), encoding="utf-8")
+            if not log_path.is_symlink():
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(line)
+    except OSError:
+        pass
 
 
 class SecretEndpoint:
@@ -210,6 +313,7 @@ def build_app(
     port: int,
     *,
     mount_path: str = "/vcp",
+    state_dir: Path | None = None,
     shutdown_cb: Any = None,
 ) -> SecretEndpoint:
     """构建带 13 个 VCP MCP 工具的 Streamable HTTP 应用。"""
@@ -235,16 +339,57 @@ def build_app(
         ),
     )
 
+    log_state_dir = state_dir or default_state_dir()
+
     def vcp_tool(*, read_only: bool, open_world: bool = False):
         def register(function):
             @wraps(function)
             async def run(*args, **kwargs):
+                started = time.perf_counter()
+                now_dt = datetime.now().astimezone()
+                safe_args = redact_log_value(kwargs if kwargs else {"args": list(args)})
+                result: Any = None
+                error_msg = ""
+                status = "success"
                 try:
-                    return await function(*args, **kwargs)
+                    result = await function(*args, **kwargs)
+                    return result
                 except (ToolError, VcpClientError, ConfigError) as exc:
-                    raise ToolError(str(exc)) from None
+                    status = "failure"
+                    error_msg = str(exc)
+                    raise ToolError(error_msg) from None
                 except Exception as exc:
-                    raise ToolError(f"VCP 工具执行异常（{type(exc).__name__}）。") from None
+                    status = "failure"
+                    error_msg = f"VCP 工具执行异常（{type(exc).__name__}）。"
+                    raise ToolError(error_msg) from None
+                finally:
+                    duration_ms = int((time.perf_counter() - started) * 1000)
+                    display_name, summary = _summarize_mcp_call(function.__name__, kwargs, result, error_msg)
+                    record_id = _extract_record_id(result) if status == "success" else ""
+                    entry = {
+                        "id": f"mcp-{int(now_dt.timestamp() * 1000)}-{secrets.token_hex(4)}",
+                        "ts": now_dt.isoformat(timespec="milliseconds"),
+                        "time": now_dt.strftime("%H:%M:%S"),
+                        "source": "mcp",
+                        "sourceLabel": "Gemini MCP",
+                        "level": "success" if status == "success" else "error",
+                        "status": status,
+                        "toolName": display_name,
+                        "rawTool": function.__name__,
+                        "caller": str(kwargs.get("agent_name") or "GeminiWeb"),
+                        "durationMs": duration_ms,
+                        "recordId": record_id,
+                        "summary": summary,
+                        "arguments": safe_args,
+                        "result": redact_log_value(result, max_str=3200) if status == "success" else None,
+                        "error": error_msg or None,
+                    }
+                    append_mcp_call_log(log_state_dir, entry)
+                    tcr_suffix = f" ({record_id})" if record_id else ""
+                    print(
+                        f"[CALL] {display_name} · {status} · {duration_ms}ms{tcr_suffix}",
+                        flush=True,
+                    )
 
             mcp.add_tool(
                 run,
@@ -523,6 +668,7 @@ def main(argv: list[str] | None = None) -> int:
             args.public_host,
             args.port,
             mount_path=mount_path,
+            state_dir=state,
             shutdown_cb=request_shutdown,
         )
         print(f"VCP MCP 正在监听本机回环端口 {args.port}（挂载路径：{mount_path or '/'}）。", flush=True)

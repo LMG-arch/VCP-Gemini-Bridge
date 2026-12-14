@@ -29,15 +29,26 @@ class VcpClientError(RuntimeError):
 
 
 def unwrap_tool_payload(raw: Any) -> Any:
-    """解包 VCP 插件返回中常见的 `{\"status\": ..., \"result\": \"<json>\"}` 结构。"""
-    if isinstance(raw, dict) and isinstance(raw.get("result"), str):
-        text = raw["result"].strip()
-        if text.startswith("{") or text.startswith("["):
-            try:
-                return json.loads(text)
-            except ValueError:
-                return raw["result"]
-        return raw["result"]
+    """解包 VCP 插件返回中常见的 `result` 或 MCP `content[0].text` JSON 字符串。"""
+    if isinstance(raw, dict):
+        if isinstance(raw.get("result"), str):
+            text = raw["result"].strip()
+            if text.startswith("{") or text.startswith("["):
+                try:
+                    return json.loads(text)
+                except ValueError:
+                    return raw["result"]
+            return raw["result"]
+        content = raw.get("content")
+        if isinstance(content, list) and content:
+            first = content[0]
+            if isinstance(first, dict) and first.get("type") == "text" and isinstance(first.get("text"), str):
+                text = first["text"].strip()
+                if text.startswith("{") or text.startswith("["):
+                    try:
+                        return json.loads(text)
+                    except ValueError:
+                        return raw
     return raw
 
 

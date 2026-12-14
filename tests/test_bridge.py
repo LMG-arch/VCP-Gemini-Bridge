@@ -236,12 +236,14 @@ class McpServerAsgiTests(unittest.IsolatedAsyncioTestCase):
             client = VcpBridgeClient(settings, transport=httpx.MockTransport(backend_handler))
             key = b"a" * 64
             shutdown_called = {"flag": False}
+            state_dir = root / "state"
             asgi_app = mcp_server.build_app(
                 client,
                 key,
                 "node.tail123.ts.net",
                 8770,
                 mount_path="/vcp",
+                state_dir=state_dir,
                 shutdown_cb=lambda: shutdown_called.__setitem__("flag", True),
             )
 
@@ -304,7 +306,7 @@ class McpServerAsgiTests(unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn("anyOf", schema_text, f"{tool['name']} schema contains anyOf")
                         self.assertNotIn("oneOf", schema_text, f"{tool['name']} schema contains oneOf")
 
-                    # 4. tools/call 端到端测试
+                    # 4. tools/call 端到端测试（包含敏感字段脱敏审计验证）
                     call_res = await http.post(
                         f"/mcp/{key.decode()}",
                         headers=mcp_headers,
@@ -312,12 +314,25 @@ class McpServerAsgiTests(unittest.IsolatedAsyncioTestCase):
                             "jsonrpc": "2.0",
                             "id": 3,
                             "method": "tools/call",
-                            "params": {"name": "vcp_call_tool", "arguments": {"tool_name": "SciCalculator", "arguments": {"expression": "1+1"}}},
+                            "params": {
+                                "name": "vcp_call_tool",
+                                "arguments": {
+                                    "tool_name": "SciCalculator",
+                                    "arguments": {"expression": "1+1", "apiToken": "secret-should-redact"},
+                                },
+                            },
                         },
                     )
                     self.assertEqual(call_res.status_code, 200)
                     payload = call_res.json()["result"]
                     self.assertFalse(payload.get("isError", False))
+
+                    call_log_file = state_dir / mcp_server.CALL_LOG_FILE_NAME
+                    self.assertTrue(call_log_file.is_file())
+                    log_text = call_log_file.read_text(encoding="utf-8")
+                    self.assertIn("vcp_call_tool → SciCalculator", log_text)
+                    self.assertIn("[REDACTED]", log_text)
+                    self.assertNotIn("secret-should-redact", log_text)
 
                 # 5. 本地签名控制通道测试
                 async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8770") as local_http:
@@ -391,6 +406,28 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
                     return httpx.Response(200, json={"status": "success", "result": json.dumps({"agents": ["Nova"]})})
                 if body["name"] == "ProjectForge":
                     return httpx.Response(200, json={"status": "success", "workspaces": []})
+                if body["name"] == "ToolCallRecordQuery":
+                    return httpx.Response(200, json={
+                        "content": [{
+                            "type": "text",
+                            "text": json.dumps({
+                                "status": "success",
+                                "total": 1,
+                                "records": [{
+                                    "id": "tcr-999-test",
+                                    "toolName": "SciCalculator",
+                                    "callerSignature": "DeepSeek",
+                                    "sourceNode": "human/tool",
+                                    "startedAt": "2026-12-14T21:20:00.000+08:00",
+                                    "durationMs": 12,
+                                    "status": "success",
+                                    "success": True,
+                                    "callContent": {"tool_name": "SciCalculator", "arguments": {"expression": "19"}},
+                                    "returnContent": {"answer": 19},
+                                }],
+                            }),
+                        }]
+                    })
                 return httpx.Response(200, json={"status": "success", "answer": 19})
             return httpx.Response(404)
 
@@ -491,6 +528,36 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(test_res.status_code, 200)
                 self.assertEqual(test_res.json()["result"]["answer"], 19)
+
+                # 全量调用日志聚合（MCP + TCR + 控制台）
+                mcp_server.append_mcp_call_log(state_dir, {
+                    "id": "mcp-1",
+                    "ts": "2026-12-14T21:21:00.000+08:00",
+                    "time": "21:21:00",
+                    "source": "mcp",
+                    "sourceLabel": "Gemini MCP",
+                    "level": "success",
+                    "status": "success",
+                    "toolName": "vcp_activate_agent",
+                    "caller": "DeepSeekOfficial",
+                    "durationMs": 18,
+                    "recordId": "",
+                    "summary": "Agent=DeepSeekOfficial 执行完成",
+                    "arguments": {"agent_name": "DeepSeekOfficial"},
+                    "result": {"ok": True},
+                    "error": None,
+                })
+                all_logs_res = await http.get("/api/call-logs?source=all&limit=50", headers=auth_headers)
+                self.assertEqual(all_logs_res.status_code, 200)
+                all_logs_data = all_logs_res.json()
+                sources = {item["source"] for item in all_logs_data["logs"]}
+                self.assertEqual(sources, {"mcp", "tcr", "console"})
+                self.assertEqual(all_logs_data["counts"]["tcrTotal"], 1)
+
+                tcr_only_res = await http.get("/api/call-logs?source=tcr&search=tcr-999-test", headers=auth_headers)
+                self.assertEqual(tcr_only_res.status_code, 200)
+                self.assertEqual(len(tcr_only_res.json()["logs"]), 1)
+                self.assertEqual(tcr_only_res.json()["logs"][0]["toolName"], "SciCalculator")
 
                 # 清除本地 token 覆写
                 cfg_res = await http.post(
