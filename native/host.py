@@ -27,7 +27,7 @@ PROXY = f"http://127.0.0.1:{PORT}"
 SHUTDOWN_ROUTE = "/local/shutdown"
 STATUS_ROUTE = "/local/status"
 MAX_FRAME = 8192
-ACTIONS = {"status", "start", "stop", "copy_url", "funnel_on", "funnel_off", "ensure_online"}
+ACTIONS = {"status", "start", "stop", "copy_url", "funnel_on", "funnel_off", "ensure_online", "recall_memory"}
 HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net", re.ASCII)
 MOUNT_PATH_RE = re.compile(r"(?:/[a-z0-9_-]{1,32})*")
 CONFLICT = f"端口 {PORT} 已被本宿主无法验证的其他进程占用。"
@@ -661,8 +661,59 @@ def state_response(server: Server | None, requested_mount: str = "/vcp", **detai
     return response
 
 
+def run_recall_memory(request):
+    """直接调用本机 VcpBridgeClient 执行 VCP 长期日记记忆与 OneRing 跨端召回（供扩展快捷注入）。"""
+    import asyncio
+    sys.path.insert(0, str(PROJECT))
+    from vcp_client import VcpBridgeClient, VcpClientError
+    from vcp_config import ConfigError, load_vcp_settings
+
+    query = str(request.get("query") or "").strip()[:1000]
+    agent_name = str(request.get("agent_name") or "").strip()[:120]
+    include_onering = request.get("include_onering") is not False
+    include_persona = request.get("include_persona") is True
+    try:
+        k_val = int(request.get("k") or 0)
+    except (TypeError, ValueError):
+        k_val = 0
+    k_opt = max(1, min(20, k_val)) if k_val > 0 else None
+    try:
+        max_chars = max(1000, min(9000, int(request.get("max_chars") or 3600)))
+    except (TypeError, ValueError):
+        max_chars = 3600
+
+    async def _run():
+        settings = load_vcp_settings()
+        client = VcpBridgeClient(settings)
+        try:
+            return await client.recall_memory(
+                query=query,
+                agent_name=agent_name,
+                k=k_opt,
+                include_onering=include_onering,
+                include_persona=include_persona,
+                max_chars=max_chars,
+            )
+        finally:
+            await client.aclose()
+
+    try:
+        data = asyncio.run(_run())
+        return {
+            "ok": True,
+            "agentName": data.get("agentName") or "",
+            "summaryText": data.get("summaryText") or "",
+            "persona": data.get("persona") or "",
+            "errors": data.get("errors"),
+        }
+    except (ConfigError, VcpClientError) as exc:
+        raise HostError(str(exc)) from None
+
+
 def dispatch(request):
     action = request["action"]
+    if action == "recall_memory":
+        return run_recall_memory(request)
     req_mount = request.get("mount_path", "/vcp")
     exe = tailscale_path()
     with operation_lock(), running_server(stopping=action == "stop") as (server, handle):
@@ -820,12 +871,19 @@ def read_request(stream):
     allowed = {"action", "mount_path"}
     if action == "start":
         allowed.add("secrets_file")
+    elif action == "recall_memory":
+        allowed = {"action", "query", "agent_name", "include_onering", "include_persona", "k", "max_chars"}
     if request.keys() - allowed:
         raise HostError("包含未允许的参数字段。")
     if "mount_path" in request:
         normalize_mount_path(request["mount_path"])
     if "secrets_file" in request and request["secrets_file"] is not None:
         file_path_checked(request["secrets_file"])
+    if action == "recall_memory":
+        for str_key in ("query", "agent_name"):
+            val = request.get(str_key)
+            if val is not None and not isinstance(val, str):
+                raise HostError(f"参数 {str_key} 必须为字符串。")
     return request
 
 

@@ -127,6 +127,7 @@ function renderState(state) {
   byId("cfg-vcp-url").value = cfg.vcpUrl || "";
   byId("cfg-ht-url").value = cfg.humanToolUrl || "";
   byId("cfg-user").value = cfg.defaultUserName || "";
+  if (byId("cfg-default-agent")) byId("cfg-default-agent").value = cfg.defaultAgent || "";
   byId("cfg-secrets-file").value = cfg.secretsFile || "";
   byId("cfg-toolbox-root").value = cfg.vcpToolBoxRoot || "";
   byId("cfg-studio-root").value = cfg.studioRoot || "";
@@ -176,6 +177,7 @@ function readConfigPayload() {
     vcpUrl: byId("cfg-vcp-url").value.trim(),
     humanToolUrl: byId("cfg-ht-url").value.trim(),
     defaultUserName: byId("cfg-user").value.trim(),
+    defaultAgent: byId("cfg-default-agent")?.value.trim() || "",
     secretsFile: byId("cfg-secrets-file").value.trim(),
     vcpToolBoxRoot: byId("cfg-toolbox-root").value.trim(),
     studioRoot: byId("cfg-studio-root").value.trim(),
@@ -240,6 +242,13 @@ async function previewAgent(name) {
     const ag = data.agent || {};
     byId("preview-agent-title").textContent = `${ag.name || name}（${ag.title || "VCP Agent"}）`;
     byId("preview-agent-maid").textContent = `署名：${ag.maid || name}`;
+    const setDefaultBtn = byId("btn-set-default-agent");
+    if (setDefaultBtn) {
+      setDefaultBtn.hidden = false;
+      const curDefault = currentState?.vcp?.activeAgent || currentState?.config?.defaultAgent || "";
+      setDefaultBtn.textContent = curDefault === (ag.name || name) ? "当前网页默认角色 ✓" : "设为网页默认角色";
+      setDefaultBtn.dataset.agentName = ag.name || name;
+    }
 
     const oneRingMsgs = Array.isArray(data.oneRing?.messages) ? data.oneRing.messages : [];
     const memoSummary = data.oneRing?.memo?.summary || "";
@@ -547,6 +556,16 @@ byId("btn-exit-console")?.addEventListener("click", async () => {
 
 // 角色 & 工具
 byId("btn-reload-agents").addEventListener("click", () => loadAgents());
+byId("btn-set-default-agent")?.addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  const agentName = btn.dataset.agentName || selectedAgentName;
+  if (!agentName) return;
+  await runButtonAction(btn, () => api("/api/config", {
+    method: "POST",
+    body: JSON.stringify({ defaultAgent: agentName }),
+  }), `已将「${agentName}」设为网页端默认记忆召唤角色。`);
+  btn.textContent = "当前网页默认角色 ✓";
+});
 let searchTimer;
 byId("tool-search").addEventListener("input", () => {
   clearTimeout(searchTimer);

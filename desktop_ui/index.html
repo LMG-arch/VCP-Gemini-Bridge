@@ -143,7 +143,7 @@
             </div>
           </div>
           <p class="hint">
-            打开 <strong>gemini.google.com</strong> →「已连接的应用 / 连接器」→「添加自定义应用」，粘贴复制好的完整地址即可使用全部 13 个 VCP 工具。为防泄露，界面仅展示脱敏预览。
+            打开 <strong>gemini.google.com</strong> →「已连接的应用 / 连接器」→「添加自定义应用」，粘贴复制好的完整地址即可使用全部 14 个 VCP 工具。为防泄露，界面仅展示脱敏预览。
           </p>
         </article>
       </section>
@@ -197,6 +197,10 @@
               <label class="field">
                 <span>默认用户称呼 (defaultUserName)</span>
                 <input id="cfg-user" type="text" placeholder="自动读取 registry.json（如 DemoUser）" class="input">
+              </label>
+              <label class="field">
+                <span>默认记忆召唤角色 (defaultAgent)</span>
+                <input id="cfg-default-agent" type="text" placeholder="留空继承 registry.json activeAgent" class="input">
               </label>
               <label class="field">
                 <span>vcp-studio-secrets.json 路径覆写</span>
@@ -257,7 +261,10 @@
           <article class="card detail-card" id="agent-preview-card">
             <div class="card-head">
               <h3 id="preview-agent-title">点击左侧角色预览</h3>
-              <span class="pill" id="preview-agent-maid" data-tone="info">—</span>
+              <div class="btn-row">
+                <span class="pill" id="preview-agent-maid" data-tone="info">—</span>
+                <button id="btn-set-default-agent" class="btn btn-accent-outline btn-sm" type="button" hidden>设为网页默认角色</button>
+              </div>
             </div>
             <div id="preview-agent-body" class="preview-body">
               <p class="muted-text">选择任意 VCP Agent 卡片，即可预览清洗后提供给网页端 Gemini 的人设与 OneRing 短期流水。</p>

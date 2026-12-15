@@ -19,7 +19,7 @@ KEY_FORMAT = re.compile(r"[0-9a-f]{64}")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]+$")
 DEFAULT_STATE_DIR_NAME = "VCPGeminiBridge"
 _CACHE_LOCK = threading.RLock()
-_AGENTS_CACHE: dict[tuple[str, str, str], tuple[float, tuple[int, int, int], dict[str, Any]]] = {}
+_AGENTS_CACHE: dict[tuple[str, str, str, str], tuple[float, tuple[int, int, int], dict[str, Any]]] = {}
 _PLUGINS_CACHE: dict[tuple[str, str], tuple[float, tuple[int, int], list[dict[str, Any]]]] = {}
 _PERSONA_CACHE: dict[tuple[str, int, int], str] = {}
 _CACHE_TTL_SECONDS = 8.0
@@ -168,6 +168,7 @@ def load_local_bridge_config(state_dir: Path | None = None) -> dict[str, Any]:
         "studioRoot": str(cfg.get("studioRoot", "") or "").strip(),
         "secretsFile": str(cfg.get("secretsFile", "") or "").strip(),
         "defaultUserName": str(cfg.get("defaultUserName", "") or "").strip(),
+        "defaultAgent": str(cfg.get("defaultAgent", "") or "").strip(),
         "autoStartService": bool(cfg.get("autoStartService", True)),
         "autoKeepAlive": bool(cfg.get("autoKeepAlive", True)),
         "windowsStartup": bool(cfg.get("windowsStartup", False)),
@@ -220,6 +221,13 @@ def save_local_bridge_config(patch: dict[str, Any], state_dir: Path | None = Non
             else:
                 next_cfg.pop(text_key, None)
 
+    if "defaultAgent" in patch:
+        raw_agent = str(patch["defaultAgent"] or "").strip()
+        if raw_agent:
+            next_cfg["defaultAgent"] = sanitize_agent_name(raw_agent)
+        else:
+            next_cfg.pop("defaultAgent", None)
+
     for bool_key in ("autoStartService", "autoKeepAlive", "windowsStartup"):
         if bool_key in patch and patch[bool_key] is not None:
             next_cfg[bool_key] = bool(patch[bool_key])
@@ -257,6 +265,7 @@ class VcpSettings:
     vcp_chat_root: Path | None = None
     studio_root: Path | None = None
     default_user_name: str = "User"
+    default_agent: str = ""
     config_sources: tuple[str, ...] = field(default_factory=tuple)
 
     def public_summary(self) -> dict[str, Any]:
@@ -270,6 +279,7 @@ class VcpSettings:
             "vcp_chat_root": str(self.vcp_chat_root) if self.vcp_chat_root else "",
             "studio_root": str(self.studio_root) if self.studio_root else "",
             "default_user_name": self.default_user_name,
+            "default_agent": self.default_agent,
             "config_sources": list(self.config_sources),
         }
 
@@ -338,6 +348,10 @@ def load_vcp_settings(
         or str(registry.get("defaultUserName", "") or "").strip()
         or "User"
     )
+    default_agent = (
+        os.environ.get("VCP_DEFAULT_AGENT", "").strip()
+        or str(local_cfg.get("defaultAgent", "") or "").strip()
+    )
 
     return VcpSettings(
         vcp_url=vcp_url,
@@ -348,6 +362,7 @@ def load_vcp_settings(
         vcp_chat_root=Path(chat_raw) if chat_raw else None,
         studio_root=resolved_studio_root if resolved_studio_root.is_dir() else None,
         default_user_name=default_user,
+        default_agent=default_agent,
         config_sources=tuple(sources),
     )
 
@@ -376,7 +391,7 @@ def clean_vcp_persona_text(agent_name: str, raw_text: str) -> str:
     header = (
         f"# {agent_name} — 网页端 Gemini VCP 协作人设\n\n"
         "> 已自动去除 VCP 专属占位符与 HTML 配色标签；请使用干净 Markdown 表达。\n"
-        f"> 调用工具契约：长期记忆检索调 `vcp_memory_search(agentName=\"{agent_name}\", ...)`；"
+        f"> 调用工具契约：主动召唤长期记忆与跨端流水优先调 `vcp_recall_memory(query=..., agent_name=\"{agent_name}\")` 或 `vcp_memory_search(agent_name=\"{agent_name}\", ...)`；"
         f"写/改日记调 `vcp_diary_write(agentName=\"{agent_name}\", ...)`；"
         f"跨端短期流水调 `vcp_onering_read` / `vcp_onering_sync(agentName=\"{agent_name}\", ...)`；"
         f"V工程同库施工调 `vcp_projectforge(agentName=\"{agent_name}\", ...)`；"
@@ -407,6 +422,7 @@ def load_agents(settings: VcpSettings, *, use_cache: bool = True) -> dict[str, A
         str(settings.studio_root or ""),
         str(settings.vcp_toolbox_root or ""),
         settings.default_user_name,
+        settings.default_agent,
     )
     reg_path = settings.studio_root / "agents" / "registry.json" if settings.studio_root else None
     agent_dir = settings.vcp_toolbox_root / "Agent" if settings.vcp_toolbox_root else None
@@ -465,7 +481,13 @@ def load_agents(settings: VcpSettings, *, use_cache: bool = True) -> dict[str, A
                 "configured": False,
             }
 
-    active_agent = str(registry.get("activeAgent", "") or "").strip()
+    active_agent = (
+        settings.default_agent
+        if settings.default_agent and settings.default_agent in agents_by_name
+        else str(registry.get("activeAgent", "") or "").strip()
+    )
+    if not active_agent and settings.default_agent:
+        active_agent = settings.default_agent
     default_user_name = (
         settings.default_user_name
         if settings.default_user_name and settings.default_user_name != "User"

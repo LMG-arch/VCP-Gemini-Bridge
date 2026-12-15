@@ -64,5 +64,23 @@ browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "vcp:recall_memory") {
+    callNative("recall_memory", {
+      query: String(message.query || "").slice(0, 1000),
+      agent_name: String(message.agentName || "").slice(0, 120),
+      include_onering: message.includeOneRing !== false,
+      include_persona: message.includePersona === true,
+      max_chars: Number(message.maxChars || 3200),
+    })
+      .then(sendResponse)
+      .catch((err) => {
+        sendResponse({
+          ok: false,
+          message: err?.message || "VCP 记忆召回失败",
+        });
+      });
+    return true;
+  }
+
   return false;
 });

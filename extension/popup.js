@@ -17,7 +17,9 @@ const byId = (id) => document.getElementById(id);
 
 const mountInput = byId("mount-path");
 const connectorInput = byId("connector");
+const memoryAgentInput = byId("memory-agent");
 const autoMentionInput = byId("auto-mention");
+const autoRecallInput = byId("auto-recall");
 const showCapsuleInput = byId("show-capsule");
 const autoInput = byId("auto");
 const autoAllInput = byId("auto-all");
@@ -170,7 +172,9 @@ byId("consent-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (saveButton.disabled) return;
   const connector = connectorInput.value.trim();
+  const memoryAgent = memoryAgentInput.value.trim();
   const autoMention = autoMentionInput.checked;
+  const autoRecallOnStart = autoRecallInput.checked;
   const showCapsule = showCapsuleInput.checked;
   if ((autoInput.checked || autoMention || showCapsule) && !connector) {
     setMessage(consentMessage, "启用自动挂载、快捷胶囊或自动确认前，请填写连接器名称。", "error");
@@ -179,7 +183,9 @@ byId("consent-form").addEventListener("submit", async (event) => {
   }
   saveButton.disabled = true;
   connectorInput.disabled = true;
+  memoryAgentInput.disabled = true;
   autoMentionInput.disabled = true;
+  autoRecallInput.disabled = true;
   showCapsuleInput.disabled = true;
   autoInput.disabled = true;
   autoAllInput.disabled = true;
@@ -192,11 +198,14 @@ byId("consent-form").addEventListener("submit", async (event) => {
       },
       vcpBridgeEnhance: {
         connector: connector || DEFAULT_CONNECTOR_NAME,
+        memoryAgent,
         autoMention,
+        autoRecallOnStart,
         showCapsule,
       },
     });
     connectorInput.value = connector;
+    memoryAgentInput.value = memoryAgent;
     setConsentBadge(autoInput.checked);
     setMessage(consentMessage, "网页联动与确认设置已保存并实时同步。", "success");
   } catch (error) {
@@ -204,7 +213,9 @@ byId("consent-form").addEventListener("submit", async (event) => {
   } finally {
     saveButton.disabled = false;
     connectorInput.disabled = false;
+    memoryAgentInput.disabled = false;
     autoMentionInput.disabled = false;
+    autoRecallInput.disabled = false;
     showCapsuleInput.disabled = false;
     autoInput.disabled = false;
     autoAllInput.disabled = false;
@@ -213,7 +224,9 @@ byId("consent-form").addEventListener("submit", async (event) => {
 
 async function loadConsent() {
   connectorInput.disabled = true;
+  memoryAgentInput.disabled = true;
   autoMentionInput.disabled = true;
+  autoRecallInput.disabled = true;
   showCapsuleInput.disabled = true;
   autoInput.disabled = true;
   autoAllInput.disabled = true;
@@ -227,14 +240,18 @@ async function loadConsent() {
     const connector = savedConnector || enhanceConnector || DEFAULT_CONNECTOR_NAME;
     const enabled = Boolean(connector && vcpWebConsent?.enabled === true);
     connectorInput.value = connector;
+    memoryAgentInput.value = typeof vcpBridgeEnhance?.memoryAgent === "string" ? vcpBridgeEnhance.memoryAgent.trim() : "";
     autoMentionInput.checked = vcpBridgeEnhance?.autoMention !== false;
+    autoRecallInput.checked = vcpBridgeEnhance?.autoRecallOnStart !== false;
     showCapsuleInput.checked = vcpBridgeEnhance?.showCapsule !== false;
     autoInput.checked = enabled;
     autoAllInput.checked = vcpWebConsent?.autoAllTools === true;
     setConsentBadge(enabled);
     saveButton.disabled = false;
     connectorInput.disabled = false;
+    memoryAgentInput.disabled = false;
     autoMentionInput.disabled = false;
+    autoRecallInput.disabled = false;
     showCapsuleInput.disabled = false;
     autoInput.disabled = false;
     autoAllInput.disabled = false;

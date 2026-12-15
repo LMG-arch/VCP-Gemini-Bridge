@@ -35,6 +35,7 @@ from vcp_client import VcpBridgeClient, VcpClientError
 from vcp_config import (
     ConfigError,
     default_state_dir,
+    invalidate_config_caches,
     load_local_bridge_config,
     load_or_create_endpoint_key,
     load_vcp_settings,
@@ -934,6 +935,7 @@ class DesktopBridgeManager:
     async def save_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         self._invalidate_ts_cache()
         updated = save_local_bridge_config(patch, self.state_dir)
+        invalidate_config_caches()
         if "windowsStartup" in patch and patch["windowsStartup"] is not None:
             want_startup = bool(patch["windowsStartup"])
             if self._manage_startup_registry and winreg is not None:

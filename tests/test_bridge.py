@@ -361,7 +361,7 @@ class McpServerAsgiTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(init_res.headers.get("cache-control"), "no-store")
                         self.assertEqual(init_res.json()["result"]["serverInfo"]["name"], "VCP Gemini Bridge")
 
-                    # 3. tools/list 校验 13 个工具且无 anyOf/oneOf
+                    # 3. tools/list 校验 14 个工具且无 anyOf/oneOf
                     list_res = await http.post(
                         f"/mcp/{key.decode()}",
                         headers=mcp_headers,
@@ -369,7 +369,8 @@ class McpServerAsgiTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(list_res.status_code, 200)
                     tools = list_res.json()["result"]["tools"]
-                    self.assertEqual(len(tools), 13)
+                    self.assertEqual(len(tools), 14)
+                    self.assertIn("vcp_recall_memory", {t["name"] for t in tools})
                     for tool in tools:
                         schema_text = json.dumps(tool["inputSchema"])
                         self.assertNotIn("anyOf", schema_text, f"{tool['name']} schema contains anyOf")
@@ -458,6 +459,11 @@ class NativeHostTests(unittest.TestCase):
         ensure_stream = io.BytesIO(struct.pack("<I", len(ensure_raw)) + ensure_raw)
         ensure_parsed = native_host.read_request(ensure_stream)
         self.assertEqual(ensure_parsed, {"action": "ensure_online", "mount_path": "/vcp"})
+
+        recall_raw = json.dumps({"action": "recall_memory", "query": "昨天做了啥", "agent_name": "DeepSeekOfficial"}).encode("utf-8")
+        recall_stream = io.BytesIO(struct.pack("<I", len(recall_raw)) + recall_raw)
+        recall_parsed = native_host.read_request(recall_stream)
+        self.assertEqual(recall_parsed["action"], "recall_memory")
 
         bad_raw = b'{"action":"status","action":"stop"}'
         bad_stream = io.BytesIO(struct.pack("<I", len(bad_raw)) + bad_raw)
@@ -757,9 +763,16 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
             client = VcpBridgeClient(settings, transport=httpx.MockTransport(handler))
             try:
                 await client.warmup()
-                act = await client.activate_agent("Nova", include_onering=True, query="记忆测试")
+                act = await client.activate_agent(include_onering=True, query="记忆测试")
+                self.assertEqual(act["agent"]["name"], "Nova")
                 self.assertEqual(act["oneRing"]["messages"][0]["content"], "流水")
                 self.assertEqual(act["memoryRecall"]["results"][0]["text"], "记忆命中")
+
+                rec = await client.recall_memory(query="记忆测试")
+                self.assertEqual(rec["agentName"], "Nova")
+                self.assertIn("[VCP 主动记忆召回 · Nova]", rec["summaryText"])
+                self.assertIn("记忆命中", rec["summaryText"])
+                self.assertIn("流水", rec["summaryText"])
             finally:
                 await client.aclose()
 

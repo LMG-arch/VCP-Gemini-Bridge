@@ -135,6 +135,10 @@ def _summarize_mcp_call(func_name: str, kwargs: dict[str, Any], result: Any, err
     elif func_name == "vcp_projectforge" and kwargs.get("command"):
         target_hint = str(kwargs["command"])
         display_name = f"vcp_projectforge.{target_hint}"
+    elif func_name == "vcp_recall_memory":
+        ag = kwargs.get("agent_name") or (result.get("agentName") if isinstance(result, dict) else "") or "默认角色"
+        q = str(kwargs.get("query") or "")[:36]
+        target_hint = f"{ag} · {q}" if q else f"{ag}（近期流水）"
     elif kwargs.get("agent_name"):
         target_hint = f"Agent={kwargs['agent_name']}"
     elif kwargs.get("tool_name"):
@@ -319,14 +323,17 @@ def build_app(
     state_dir: Path | None = None,
     shutdown_cb: Any = None,
 ) -> SecretEndpoint:
-    """构建带 13 个 VCP MCP 工具的 Streamable HTTP 应用。"""
+    """构建带 14 个 VCP MCP 工具的 Streamable HTTP 应用。"""
     mcp = FastMCP(
         "VCP Gemini Bridge",
         instructions=(
-            "你已连接到用户的本机 VCPToolBox 生态。"
-            "若要化身或加载特定 VCP 角色（人设 + OneRing 跨端流水），请调用 vcp_activate_agent；"
-            "长期日记检索用 vcp_memory_search / vcp_diary_search，写日记用 vcp_diary_write；"
-            "V工程协同用 vcp_projectforge；调用任意 VCP 插件前可先用 vcp_list_tools / vcp_get_tool_detail 查参数，再用 vcp_call_tool 执行。"
+            "你已连接到用户的本机 VCPToolBox 记忆与工具生态。\n"
+            "【主动使用 VCP 记忆铁律】\n"
+            "1. 每当用户提及过往项目、历史决策、个人偏好、旧配置，或用户要求“回忆/查记忆/用 VCP 记忆/接续之前对话”时，"
+            "必须先主动调用 vcp_recall_memory(query=关键问题, agent_name=可选角色名) 一次性召回 VCP 长期日记记忆（RiverMemo/原生 RAG/BM25 兜底）与 OneRing 跨端近期流水，严禁凭空猜测；\n"
+            "2. 若需完整加载某位 VCP 角色（人设 + 跨端短期流水 + 可选记忆），调用 vcp_activate_agent（agent_name 留空则自动选用当前默认活跃角色）；\n"
+            "3. 需要精细筛选日记本/标签/元思维池时调 vcp_memory_search 或 vcp_diary_search；重要决策或开发收口后用 vcp_diary_write 与 vcp_onering_sync 沉淀记忆；\n"
+            "4. V工程协同用 vcp_projectforge；其他 VCP 插件先用 vcp_list_tools / vcp_get_tool_detail 查参数，再用 vcp_call_tool 执行。"
         ),
         stateless_http=True,
         json_response=True,
@@ -418,17 +425,42 @@ def build_app(
 
     @vcp_tool(read_only=True)
     async def vcp_activate_agent(
-        agent_name: str,
+        agent_name: str = "",
         include_onering: bool = True,
         onering_limit: int = 8,
         query: str = "",
     ) -> dict[str, Any]:
-        """加载指定 VCP Agent 的人设铁律、OneRing 跨端近期流水，以及可选的初始记忆召回。"""
+        """加载指定 VCP Agent（留空则自动选用当前默认活跃角色）的人设铁律、OneRing 跨端近期流水，以及可选的初始记忆召回。"""
         return await client.activate_agent(
             agent_name=agent_name,
             include_onering=include_onering,
             onering_limit=onering_limit,
             query=query,
+        )
+
+    @vcp_tool(read_only=True)
+    async def vcp_recall_memory(
+        query: str = "",
+        agent_name: str = "",
+        diaries: list[str] = Field(default_factory=list),
+        k: int = 0,
+        include_onering: bool = True,
+        onering_limit: int = 6,
+        include_persona: bool = False,
+        mode: str = "auto",
+        max_chars: int = 9000,
+    ) -> dict[str, Any]:
+        """主动召唤 VCP 长期日记记忆（RiverMemo/原生 RAG/BM25 兜底）与 OneRing 跨端近期流水。agent_name 留空时自动使用当前默认角色。"""
+        return await client.recall_memory(
+            query=query,
+            agent_name=agent_name,
+            diaries=diaries or None,
+            k=k if k > 0 else None,
+            include_onering=include_onering,
+            onering_limit=onering_limit,
+            include_persona=include_persona,
+            mode=mode or "auto",
+            max_chars=max_chars,
         )
 
     @vcp_tool(read_only=True)

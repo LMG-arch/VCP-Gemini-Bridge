@@ -14,6 +14,7 @@ from vcp_config import (
     ConfigError,
     VcpSettings,
     is_endpoint_allowed,
+    list_available_diaries,
     load_agents,
     read_agent_persona,
     sanitize_agent_name,
@@ -89,6 +90,111 @@ def _resolve_agent_record(agents_state: dict[str, Any], agent_name: str | None) 
         if name.lower() == lowered:
             return entry
     return None
+
+
+def _resolve_effective_agent(agents_state: dict[str, Any], agent_name: str | None) -> dict[str, Any] | None:
+    """按显式名称 -> activeAgent -> 首个已配置角色 -> 首个发现角色的顺序解析默认 Agent。"""
+    rec = _resolve_agent_record(agents_state, agent_name)
+    if rec is not None:
+        return rec
+    if str(agent_name or "").strip():
+        return None
+    agents_list = agents_state.get("agents") or []
+    for item in agents_list:
+        if isinstance(item, dict) and item.get("configured"):
+            return item
+    return agents_list[0] if agents_list and isinstance(agents_list[0], dict) else None
+
+
+def _extract_memory_snippets(mem_data: Any, *, max_items: int = 8) -> list[str]:
+    """从 Native RAG 或 RiverMemo 返回载荷中抽取紧凑可读的记忆片段列表。"""
+    if not isinstance(mem_data, dict):
+        return []
+    snippets: list[str] = []
+    if isinstance(mem_data.get("context"), str) and mem_data["context"].strip():
+        snippets.append(mem_data["context"].strip()[:1600])
+    for key in ("results", "direct", "associate", "metaThinking", "chunks"):
+        items = mem_data.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or item.get("content") or item.get("snippet") or "").strip()
+            if not text:
+                continue
+            src_parts = [str(p) for p in (item.get("diary"), item.get("folder"), item.get("file"), item.get("fileName")) if p]
+            src_label = "/".join(src_parts) if src_parts else key
+            score = item.get("score")
+            score_txt = f" ({float(score):.3f})" if isinstance(score, (int, float)) else ""
+            snippets.append(f"[{src_label}{score_txt}] {text[:420]}")
+            if len(snippets) >= max_items:
+                return snippets
+    return snippets
+
+
+def _format_recall_summary(
+    *,
+    agent_name: str,
+    query: str,
+    memory_data: Any,
+    diary_fallback: Any,
+    one_ring_data: Any,
+    max_chars: int = 3600,
+) -> str:
+    """将 VCP 长期记忆、BM25 兜底与 OneRing 跨端流水聚合成高信息密度召唤文本。"""
+    sections: list[str] = []
+    header = f"[VCP 主动记忆召回 · {agent_name or '公共记忆'}]"
+    if query:
+        header += f"（检索词：{query}）"
+    sections.append(header)
+
+    mem_snippets = _extract_memory_snippets(memory_data, max_items=6)
+    if mem_snippets:
+        sections.append("### 长期日记记忆（RiverMemo / 原生 RAG）\n" + "\n".join(f"- {s}" for s in mem_snippets))
+
+    if isinstance(diary_fallback, dict):
+        fb_items = diary_fallback.get("results") or diary_fallback.get("matches") or []
+        if isinstance(fb_items, list) and fb_items:
+            fb_lines = []
+            for item in fb_items[:5]:
+                if isinstance(item, dict):
+                    fname = item.get("file") or item.get("fileName") or item.get("path") or "日记"
+                    txt = str(item.get("snippet") or item.get("text") or item.get("content") or "").strip()[:320]
+                    if txt:
+                        fb_lines.append(f"- [{fname}] {txt}")
+            if fb_lines:
+                sections.append("### 日记关键词检索补充\n" + "\n".join(fb_lines))
+        elif isinstance(diary_fallback.get("result"), str) and diary_fallback["result"].strip():
+            sections.append("### 日记关键词检索补充\n" + diary_fallback["result"].strip()[:900])
+
+    if isinstance(one_ring_data, dict):
+        memo_summary = str((one_ring_data.get("memo") or {}).get("summary") or "").strip()
+        msgs = one_ring_data.get("messages")
+        ring_lines: list[str] = []
+        if memo_summary:
+            ring_lines.append(f"- 短期摘要：{memo_summary[:500]}")
+        if isinstance(msgs, list):
+            for m in msgs[-6:]:
+                if not isinstance(m, dict):
+                    continue
+                content = str(m.get("content") or "").strip().replace("\n", " ")[:180]
+                if not content:
+                    continue
+                sender = m.get("senderName") or m.get("role") or "user"
+                src = m.get("frontendSource") or "VCP"
+                ts = str(m.get("timestamp") or "")[-8:]
+                ring_lines.append(f"- [{ts} {sender}@{src}] {content}")
+        if ring_lines:
+            sections.append("### OneRing 跨端近期流水\n" + "\n".join(ring_lines))
+
+    if len(sections) == 1:
+        sections.append("（暂无命中历史记忆或跨端流水；如需补充可指定其他日记本或关键词。）")
+
+    joined = "\n\n".join(sections)
+    if len(joined) > max_chars:
+        joined = joined[: max_chars - 24] + "\n\n...（召回摘要已按上限裁剪）"
+    return joined
 
 
 class VcpBridgeClient:
@@ -351,19 +457,23 @@ class VcpBridgeClient:
 
     async def activate_agent(
         self,
-        agent_name: str,
+        agent_name: str = "",
         *,
         include_onering: bool = True,
         onering_limit: int = 8,
         query: str = "",
     ) -> dict[str, Any]:
-        """加载指定 Agent 的清洗人设、OneRing 短期流水以及可选的记忆召回。"""
-        clean_name = sanitize_agent_name(agent_name)
+        """加载指定（或当前默认活跃）Agent 的清洗人设、OneRing 短期流水以及可选的记忆召回。"""
         state = load_agents(self.settings)
-        agent = _resolve_agent_record(state, clean_name)
+        if str(agent_name or "").strip():
+            clean_name = sanitize_agent_name(agent_name)
+            agent = _resolve_agent_record(state, clean_name)
+        else:
+            agent = _resolve_effective_agent(state, None)
+            clean_name = agent["name"] if agent else ""
         if not agent:
             available = ", ".join(a["name"] for a in state["agents"][:20])
-            raise VcpClientError(f"未找到名为「{clean_name}」的 VCP Agent。可用：{available or '无'}")
+            raise VcpClientError(f"未找到名为「{clean_name or '默认'}」的 VCP Agent。可用：{available or '无'}")
 
         persona_text = read_agent_persona(self.settings, agent)
         one_ring_data: Any = None
@@ -486,6 +596,14 @@ class VcpBridgeClient:
             str(item).strip() for item in (diaries or (agent.get("diaries") if agent else []) or []) if str(item).strip()
         ]
         if not resolved_diaries:
+            avail_diaries = list_available_diaries(self.settings)
+            fallback_candidates = []
+            if agent:
+                maid = str(agent.get("maid") or agent.get("name") or "").strip()
+                fallback_candidates.extend([maid, f"{maid}的知识"])
+            fallback_candidates.extend(["公共的知识", "公共的日常"])
+            resolved_diaries = [d for d in dict.fromkeys(fallback_candidates) if d and d in avail_diaries]
+        if not resolved_diaries:
             raise VcpClientError("未指定日记本 diaries，且未匹配到绑定日记本的 VCP Agent。")
 
         resolved_k = max(1, min(100, int(k if k is not None else (agent.get("defaultK") if agent else 5) or 5)))
@@ -531,6 +649,116 @@ class VcpBridgeClient:
                 fallback.pop("metaThinking", None)
                 return await self.call_memory_search_api(fallback)
             raise
+
+    async def recall_memory(
+        self,
+        *,
+        query: str = "",
+        agent_name: str = "",
+        diaries: list[str] | None = None,
+        k: int | None = None,
+        include_onering: bool = True,
+        onering_limit: int = 6,
+        include_persona: bool = False,
+        mode: str = "auto",
+        max_chars: int = 9000,
+    ) -> dict[str, Any]:
+        """一站式主动召唤 VCP 记忆（并发检索长期日记记忆 + OneRing 跨端流水 + 必要时 BM25 兜底）。"""
+        state = load_agents(self.settings)
+        if str(agent_name or "").strip():
+            clean_name = sanitize_agent_name(agent_name)
+            agent = _resolve_agent_record(state, clean_name)
+            if not agent:
+                available = ", ".join(a["name"] for a in state["agents"][:20])
+                raise VcpClientError(f"未找到名为「{clean_name}」的 VCP Agent。可用：{available or '无'}")
+        else:
+            agent = _resolve_effective_agent(state, None)
+
+        resolved_name = agent["name"] if agent else ""
+        clean_query = str(query or "").strip()
+
+        async def _do_memory() -> tuple[Any, str | None]:
+            if not clean_query:
+                return None, None
+            try:
+                res = await self.memory_search(
+                    query=clean_query,
+                    agent_name=resolved_name or None,
+                    diaries=diaries,
+                    k=k,
+                    mode=mode or "auto",
+                    max_chars=max_chars,
+                )
+                return res, None
+            except VcpClientError as exc:
+                return None, str(exc)
+
+        async def _do_onering() -> tuple[Any, str | None]:
+            if not include_onering or not resolved_name:
+                return None, None
+            if agent and agent.get("oneRingEnabled", True) is False:
+                return None, None
+            try:
+                data = await self.onering_read(agent_name=resolved_name, limit=onering_limit)
+                return data, None
+            except VcpClientError as exc:
+                return None, str(exc)
+
+        (memory_data, memory_error), (one_ring_data, one_ring_error) = await asyncio.gather(
+            _do_memory(),
+            _do_onering(),
+        )
+
+        # 若语义记忆未命中或异常，自动使用 DailyNoteSearcher BM25 兜底补充
+        diary_fallback: Any = None
+        diary_fallback_error: str | None = None
+        if clean_query and not _extract_memory_snippets(memory_data, max_items=1):
+            try:
+                target_folder = ""
+                if diaries:
+                    target_folder = str(diaries[0]).strip()
+                elif agent:
+                    agent_diaries = [str(d).strip() for d in (agent.get("diaries") or []) if str(d).strip()]
+                    personal = next((d for d in agent_diaries if not d.startswith("公共")), "")
+                    target_folder = personal or str(agent.get("maid") or "").strip() or (agent_diaries[0] if agent_diaries else "")
+                raw_fb = await self.diary_search(
+                    mode="bm25" if target_folder else "text",
+                    query=clean_query,
+                    folder=target_folder,
+                    bm25_limit=6,
+                    max_results=12,
+                )
+                diary_fallback = unwrap_tool_payload(raw_fb)
+            except VcpClientError as exc:
+                diary_fallback_error = str(exc)
+
+        persona_text = read_agent_persona(self.settings, agent) if (include_persona and agent) else ""
+        errors = {
+            key: val
+            for key, val in {
+                "memory": memory_error,
+                "oneRing": one_ring_error,
+                "diaryFallback": diary_fallback_error,
+            }.items()
+            if val
+        }
+        summary_text = _format_recall_summary(
+            agent_name=resolved_name,
+            query=clean_query,
+            memory_data=memory_data,
+            diary_fallback=diary_fallback,
+            one_ring_data=one_ring_data,
+        )
+        return {
+            "agentName": resolved_name,
+            "query": clean_query,
+            "summaryText": summary_text,
+            "memory": memory_data,
+            "diaryFallback": diary_fallback,
+            "oneRing": one_ring_data,
+            "persona": persona_text or None,
+            "errors": errors or None,
+        }
 
     async def diary_write(
         self,

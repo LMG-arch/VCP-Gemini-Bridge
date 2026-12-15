@@ -120,10 +120,23 @@
           <input id="connector" class="input" type="text" placeholder="默认 VCP Gemini Bridge（区分大小写）" autocomplete="off" spellcheck="false">
         </div>
 
+        <div class="field">
+          <label class="field-label" for="memory-agent">记忆召唤指定角色（留空自动跟随桌面默认角色）</label>
+          <input id="memory-agent" class="input" type="text" placeholder="如 DeepSeekOfficial（留空自动读取）" autocomplete="off" spellcheck="false">
+        </div>
+
         <label class="toggle-row" for="auto-mention">
           <span class="toggle-label">新对话首句自动挂载 <code>@连接器</code>（免每次重输）</span>
           <span class="switch">
             <input id="auto-mention" type="checkbox" checked>
+            <span class="switch-track" aria-hidden="true"></span>
+          </span>
+        </label>
+
+        <label class="toggle-row" for="auto-recall">
+          <span class="toggle-label">新对话首句自动直召 VCP 记忆（随时可按 <code>Alt+M</code> 召唤）</span>
+          <span class="switch">
+            <input id="auto-recall" type="checkbox" checked>
             <span class="switch-track" aria-hidden="true"></span>
           </span>
         </label>

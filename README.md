@@ -70,13 +70,14 @@ $ExtensionId = '<替换为32位扩展ID>'
 
 ---
 
-## 三、暴露的 13 个核心 MCP 工具
+## 三、暴露的 14 个核心 MCP 工具
 
 | 工具 | 作用 | 权限类型 |
 | --- | --- | --- |
 | `vcp_get_status` | 探测 VCP 主服、HumanTool、AntigravityBridge、ProjectForge 健康状态与工具规模 | 只读 |
 | `vcp_list_agents` | 列出所有可用的 VCP Agent 角色、默认署名与记忆配置 | 只读 |
-| `vcp_activate_agent` | 唤醒指定 Agent，加载清洗后人设、OneRing 跨端流水与可选初始记忆召回 | 只读 |
+| `vcp_activate_agent` | 唤醒指定或默认活跃 Agent，加载清洗后人设、OneRing 跨端流水与可选初始记忆召回 | 只读 |
+| `vcp_recall_memory` | 一键主动召唤 VCP 长期日记记忆（RiverMemo/原生 RAG + BM25 兜底）与 OneRing 跨端近期流水 | 只读 |
 | `vcp_memory_search` | 双轨 RiverMemo / 原生 RAG 管线检索长期记忆 | 只读 |
 | `vcp_diary_search` | 调用 DailyNoteSearcher（BM25/全文/正则）与 DailyNoteManager 检索或列表日记 | 只读 |
 | `vcp_onering_read` | 读取 OneRingMemo 摘要与近期跨端对话流水 | 只读 |
@@ -105,7 +106,7 @@ $ExtensionId = '<替换为32位扩展ID>'
 
 | 路径 | 说明 |
 | --- | --- |
-| `server.py` | Streamable HTTP MCP 服务端、双路径（`/mcp/<key>` 与 `/vcp/mcp/<key>`）安全网关与 13 个核心 VCP 工具 |
+| `server.py` | Streamable HTTP MCP 服务端、双路径（`/mcp/<key>` 与 `/vcp/mcp/<key>`）安全网关与 14 个核心 VCP 工具 |
 | `vcp_config.py`、`vcp_client.py` | 配置只读合并、SSRF 端点白名单校验、Agent 人设清洗、插件扫描及 VCP 异步客户端 |
 | `desktop_app.py`、`desktop_server.py`、`desktop_ui/` | 本地桌面端控制设置中心（`127.0.0.1:18771`）与无地址栏独立桌面窗体入口 |
 | `extension/` | Chrome / Edge / Helium 浏览器管理扩展与 Gemini 网页自动确认脚本（见 [INSTALL.md](extension/INSTALL.md)） |
