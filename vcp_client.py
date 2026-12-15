@@ -107,13 +107,23 @@ def _resolve_effective_agent(agents_state: dict[str, Any], agent_name: str | Non
 
 
 def _extract_memory_snippets(mem_data: Any, *, max_items: int = 8) -> list[str]:
-    """从 Native RAG 或 RiverMemo 返回载荷中抽取紧凑可读的记忆片段列表。"""
+    """从 Native RAG（expandedText/metaFormula）或 RiverMemo 返回载荷中抽取紧凑可读的记忆片段列表。"""
     if not isinstance(mem_data, dict):
         return []
     snippets: list[str] = []
+    expanded = str(mem_data.get("expandedText") or "").strip()
+    if expanded:
+        snippets.append(f"[原生RAG记忆区] {expanded[:2000]}")
     if isinstance(mem_data.get("context"), str) and mem_data["context"].strip():
         snippets.append(mem_data["context"].strip()[:1600])
-    for key in ("results", "direct", "associate", "metaThinking", "chunks"):
+    key_labels = {
+        "results": "RAG检索",
+        "direct": "直达记忆",
+        "associate": "关联扩散",
+        "metaThinking": "元思考推演",
+        "chunks": "记忆块",
+    }
+    for key, label in key_labels.items():
         items = mem_data.get(key)
         if not isinstance(items, list):
             continue
@@ -124,10 +134,10 @@ def _extract_memory_snippets(mem_data: Any, *, max_items: int = 8) -> list[str]:
             if not text:
                 continue
             src_parts = [str(p) for p in (item.get("diary"), item.get("folder"), item.get("file"), item.get("fileName")) if p]
-            src_label = "/".join(src_parts) if src_parts else key
+            src_label = "/".join(src_parts) if src_parts else label
             score = item.get("score")
             score_txt = f" ({float(score):.3f})" if isinstance(score, (int, float)) else ""
-            snippets.append(f"[{src_label}{score_txt}] {text[:420]}")
+            snippets.append(f"[{label} · {src_label}{score_txt}] {text[:420]}")
             if len(snippets) >= max_items:
                 return snippets
     return snippets
@@ -140,18 +150,30 @@ def _format_recall_summary(
     memory_data: Any,
     diary_fallback: Any,
     one_ring_data: Any,
+    persona_text: str = "",
     max_chars: int = 3600,
 ) -> str:
-    """将 VCP 长期记忆、BM25 兜底与 OneRing 跨端流水聚合成高信息密度召唤文本。"""
+    """将 VCP 原生 RAG（含元思考势陷）、长期记忆、BM25 兜底、OneRing 与可选人设聚合成高密度同步块。"""
     sections: list[str] = []
     header = f"[VCP 主动记忆召回 · {agent_name or '公共记忆'}]"
     if query:
         header += f"（检索词：{query}）"
     sections.append(header)
 
+    if persona_text:
+        clean_persona = persona_text.strip()
+        if len(clean_persona) > 800:
+            clean_persona = clean_persona[:800] + "…"
+        sections.append("### 当前 VCP 角色同步定位\n" + clean_persona)
+
+    if isinstance(memory_data, dict):
+        meta_formula = str(memory_data.get("metaFormula") or "").strip()
+        if meta_formula:
+            sections.append(f"### 元思考思维拓扑\n{meta_formula[:600]}")
+
     mem_snippets = _extract_memory_snippets(memory_data, max_items=6)
     if mem_snippets:
-        sections.append("### 长期日记记忆（RiverMemo / 原生 RAG）\n" + "\n".join(f"- {s}" for s in mem_snippets))
+        sections.append("### 长期日记与原生记忆区（VCP RAG / RiverMemo）\n" + "\n".join(f"- {s}" for s in mem_snippets))
 
     if isinstance(diary_fallback, dict):
         fb_items = diary_fallback.get("results") or diary_fallback.get("matches") or []
@@ -578,8 +600,8 @@ class VcpBridgeClient:
                         "conversation": conv_list[-12:],
                         "includeMetaV3": agent.get("nativeRagIncludeMetaV3", True) is not False,
                         "includeTdb": agent.get("nativeRagIncludeTdb", True) is not False,
-                        "includeMetaV2": agent.get("nativeRagIncludeMetaV2", False) is True,
-                        "includeTimeline": agent.get("nativeRagIncludeTimeline", False) is True,
+                        "includeMetaV2": agent.get("nativeRagIncludeMetaV2", True) is not False,
+                        "includeTimeline": agent.get("nativeRagIncludeTimeline", True) is not False,
                         "maxChars": max(1000, min(16000, int(max_chars))),
                     },
                     timeout_seconds=12.0,
@@ -622,12 +644,12 @@ class VcpBridgeClient:
 
         if meta_thinking is not None:
             body["metaThinking"] = meta_thinking
-        elif agent and agent.get("metaThinkingEnabled"):
+        elif agent is None or agent.get("metaThinkingEnabled", True) is not False:
             mt: dict[str, Any] = {}
-            pool = str(agent.get("metaThinkingPool") or "").strip()
+            pool = str((agent or {}).get("metaThinkingPool") or "").strip()
             if pool:
                 mt["pool"] = pool[:200]
-            if agent.get("metaThinkingGroup"):
+            if (agent or {}).get("metaThinkingGroup"):
                 mt["group"] = True
             body["metaThinking"] = mt if mt else True
 
@@ -660,10 +682,11 @@ class VcpBridgeClient:
         include_onering: bool = True,
         onering_limit: int = 6,
         include_persona: bool = False,
+        conversation: list[dict[str, str]] | None = None,
         mode: str = "auto",
         max_chars: int = 9000,
     ) -> dict[str, Any]:
-        """一站式主动召唤 VCP 记忆（并发检索长期日记记忆 + OneRing 跨端流水 + 必要时 BM25 兜底）。"""
+        """一站式主动召唤 VCP 记忆（并发检索原生 RAG/元思考/RiverMemo + OneRing 跨端流水 + 必要时 BM25 兜底）。"""
         state = load_agents(self.settings)
         if str(agent_name or "").strip():
             clean_name = sanitize_agent_name(agent_name)
@@ -686,6 +709,7 @@ class VcpBridgeClient:
                     agent_name=resolved_name or None,
                     diaries=diaries,
                     k=k,
+                    conversation=conversation,
                     mode=mode or "auto",
                     max_chars=max_chars,
                 )
@@ -748,6 +772,8 @@ class VcpBridgeClient:
             memory_data=memory_data,
             diary_fallback=diary_fallback,
             one_ring_data=one_ring_data,
+            persona_text=persona_text,
+            max_chars=min(4800, max(1200, int(max_chars))),
         )
         return {
             "agentName": resolved_name,

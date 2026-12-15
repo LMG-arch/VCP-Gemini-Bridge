@@ -46,7 +46,9 @@
   let enhanceConnector = DEFAULT_CONNECTOR_NAME;
   let memoryAgent = "";
   let autoMention = true;
-  let autoRecallOnStart = true;
+  let memoryMode = "every_turn";
+  let autoSyncOneRing = true;
+  let injectPersonaOnStart = true;
   let showCapsule = true;
   let revision = 0;
   let timer;
@@ -56,6 +58,8 @@
   let capsuleRefs = null;
   let capsuleCollapsed = false;
   let statusRefreshTimer = null;
+  let syncPollTimer = null;
+  let lastSyncedKey = "";
 
   function parseConfig(value) {
     if (value?.enabled !== true || typeof value.connector !== "string") {
@@ -67,11 +71,17 @@
   function parseEnhance(consentVal, enhanceVal) {
     const c1 = typeof enhanceVal?.connector === "string" ? enhanceVal.connector.trim() : "";
     const c2 = typeof consentVal?.connector === "string" ? consentVal.connector.trim() : "";
+    let mode = typeof enhanceVal?.memoryMode === "string" ? enhanceVal.memoryMode : "";
+    if (!["every_turn", "first_turn", "manual"].includes(mode)) {
+      mode = enhanceVal?.autoRecallOnStart === false ? "manual" : "every_turn";
+    }
     return {
       connector: c1 || c2 || DEFAULT_CONNECTOR_NAME,
       memoryAgent: typeof enhanceVal?.memoryAgent === "string" ? enhanceVal.memoryAgent.trim() : "",
       autoMention: enhanceVal?.autoMention !== false,
-      autoRecallOnStart: enhanceVal?.autoRecallOnStart !== false,
+      memoryMode: mode,
+      autoSyncOneRing: enhanceVal?.autoSyncOneRing !== false,
+      injectPersonaOnStart: enhanceVal?.injectPersonaOnStart !== false,
       showCapsule: enhanceVal?.showCapsule !== false,
     };
   }
@@ -315,15 +325,101 @@
     }
   }
 
-  function extractQueryFromEditor(editor) {
-    let txt = getEditorText(editor).trim();
+  function stripInjectedMemoryBlock(rawText) {
+    let txt = String(rawText || "");
+    txt = txt.replace(/\n*\[以下是本机 VCP 主动召唤的记忆与跨端流水参考\][\s\S]*?\[\/VCP记忆参考\]\s*/g, "");
     if (enhanceConnector) {
-      const mentionPrefix = `@${enhanceConnector}`;
-      if (txt.toLowerCase().startsWith(mentionPrefix.toLowerCase())) {
-        txt = txt.slice(mentionPrefix.length).trim();
-      }
+      const escaped = enhanceConnector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      txt = txt.replace(new RegExp(`^@${escaped}\\s*`, "i"), "");
     }
-    return txt.slice(0, 600);
+    return txt.trim();
+  }
+
+  function extractQueryFromEditor(editor) {
+    return stripInjectedMemoryBlock(getEditorText(editor)).slice(0, 600);
+  }
+
+  function collectRecentConversation(maxMessages = 6) {
+    const nodes = [...document.querySelectorAll(
+      'user-query, [data-message-author-role="user"], model-response, [data-message-author-role="model"]'
+    )];
+    // 去重（防止嵌套元素重复匹配）
+    const topNodes = nodes.filter((el) => !nodes.some((other) => other !== el && other.contains(el)));
+    const conv = [];
+    for (const node of topNodes.slice(-maxMessages * 2)) {
+      const isUser = node.matches('user-query, [data-message-author-role="user"]');
+      const raw = (node.innerText || node.textContent || "").trim();
+      const cleaned = isUser ? stripInjectedMemoryBlock(raw) : raw.trim();
+      if (!cleaned) continue;
+      conv.push({
+        role: isUser ? "user" : "assistant",
+        content: cleaned.slice(0, 500),
+      });
+    }
+    return conv.slice(-maxMessages);
+  }
+
+  function getModelResponseNodes() {
+    const nodes = [...document.querySelectorAll('model-response, [data-message-author-role="model"]')];
+    return nodes.filter((el) => !nodes.some((other) => other !== el && other.contains(el)));
+  }
+
+  function isGeminiGenerating() {
+    const stopBtn = document.querySelector(
+      'button[aria-label*="停止"], button[aria-label*="Stop generating"], button[aria-label*="Stop response"]'
+    );
+    return Boolean(stopBtn && visible(stopBtn));
+  }
+
+  function watchTurnCompletionAndSyncOneRing(cleanUserText, baselineCount) {
+    if (!autoSyncOneRing || !cleanUserText) return;
+    if (syncPollTimer) {
+      clearInterval(syncPollTimer);
+      syncPollTimer = null;
+    }
+    const startedAt = Date.now();
+    let lastText = "";
+    let stableTicks = 0;
+
+    syncPollTimer = setInterval(() => {
+      if (Date.now() - startedAt > 90_000) {
+        clearInterval(syncPollTimer);
+        syncPollTimer = null;
+        return;
+      }
+      const models = getModelResponseNodes();
+      if (models.length <= baselineCount) return;
+      const latest = models[models.length - 1];
+      const textEl = latest.querySelector(".markdown, message-content") || latest;
+      const curText = (textEl.innerText || textEl.textContent || "").trim();
+      if (!curText) return;
+      if (isGeminiGenerating()) {
+        lastText = curText;
+        stableTicks = 0;
+        return;
+      }
+      if (curText === lastText) {
+        stableTicks++;
+      } else {
+        lastText = curText;
+        stableTicks = 0;
+      }
+      if (stableTicks >= 2) {
+        clearInterval(syncPollTimer);
+        syncPollTimer = null;
+        const turnKey = `${cleanUserText.slice(0, 80)}::${curText.slice(0, 80)}`;
+        if (turnKey === lastSyncedKey) return;
+        lastSyncedKey = turnKey;
+        void browser.runtime.sendMessage({
+          type: "vcp:record_onering",
+          agentName: memoryAgent,
+          userText: cleanUserText.slice(0, 1500),
+          assistantText: curText.slice(0, 1800),
+        }).then((res) => {
+          if (res?.ok) setCapsuleHint("OneRing 跨端已同步");
+        }).catch(() => {});
+      }
+    }, 900);
   }
 
   function insertTextAtEnd(editor, text) {
@@ -350,7 +446,7 @@
     }
   }
 
-  async function recallMemoryFromHost(queryText, { timeoutMs = 2800 } = {}) {
+  async function recallMemoryFromHost(queryText, { timeoutMs = 2800, includePersona = false, conversation = [] } = {}) {
     try {
       const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs));
       const rpcPromise = browser.runtime.sendMessage({
@@ -358,8 +454,9 @@
         query: queryText,
         agentName: memoryAgent,
         includeOneRing: true,
-        includePersona: false,
-        maxChars: 2800,
+        includePersona,
+        conversation,
+        maxChars: includePersona ? 3000 : 2200,
       });
       return await Promise.race([rpcPromise, timeoutPromise]);
     } catch {
@@ -367,12 +464,13 @@
     }
   }
 
-  async function injectRecalledMemoryIntoEditor(editor, { ensureMention = true, timeoutMs = 2800 } = {}) {
+  async function injectRecalledMemoryIntoEditor(editor, { ensureMention = true, timeoutMs = 2800, includePersona = false } = {}) {
     if (!editor) return false;
     const rawText = getEditorText(editor);
     if (rawText.includes("[VCP 主动记忆召回")) return false;
     const queryText = extractQueryFromEditor(editor);
-    const reply = await recallMemoryFromHost(queryText, { timeoutMs });
+    const conversation = collectRecentConversation(6);
+    const reply = await recallMemoryFromHost(queryText, { timeoutMs, includePersona, conversation });
     if (!reply?.ok || !reply.summaryText) return false;
     if (ensureMention && enhanceConnector) {
       await injectConnectorMention(editor, enhanceConnector, { atStart: true });
@@ -393,7 +491,8 @@
       capsuleRefs.recallBtn.textContent = "召回中…";
     }
     try {
-      const agentTag = await injectRecalledMemoryIntoEditor(editor, { ensureMention: true, timeoutMs: 4500 });
+      const includePersona = isFreshConversation() && injectPersonaOnStart;
+      const agentTag = await injectRecalledMemoryIntoEditor(editor, { ensureMention: true, timeoutMs: 4500, includePersona });
       if (agentTag) {
         setCapsuleHint(`已召唤 ${agentTag} 的 VCP 记忆`);
       } else {
@@ -588,14 +687,23 @@
   }
 
   async function handleAutoEnhanceBeforeSubmit(editor) {
-    if (isHandlingSubmit || (!autoMention && !autoRecallOnStart)) return;
+    if (isHandlingSubmit) return;
     isHandlingSubmit = true;
+    const cleanUserText = extractQueryFromEditor(editor);
+    const baselineModels = getModelResponseNodes().length;
     try {
-      const needMention = autoMention && enhanceConnector;
-      const needRecall = autoRecallOnStart && !getEditorText(editor).includes("[VCP 主动记忆召回");
-      // 若需要同步召回记忆，在后台先起请求与挂载 @ 并行执行，严格限时 2.4s 防阻塞发送
+      const fresh = isFreshConversation();
+      const rawText = getEditorText(editor);
+      const needMention = fresh && autoMention && enhanceConnector && !rawText.includes("@");
+      const needRecall = !rawText.includes("[VCP 主动记忆召回")
+        && (memoryMode === "every_turn" || (memoryMode === "first_turn" && fresh));
+
       const recallTask = needRecall
-        ? recallMemoryFromHost(extractQueryFromEditor(editor), { timeoutMs: 2400 })
+        ? recallMemoryFromHost(cleanUserText, {
+            timeoutMs: 2600,
+            includePersona: fresh && injectPersonaOnStart,
+            conversation: fresh ? [] : collectRecentConversation(6),
+          })
         : Promise.resolve(null);
 
       if (needMention) {
@@ -607,6 +715,7 @@
       }
       await new Promise((r) => setTimeout(r, 80));
       bypassNextSubmit = true;
+      watchTurnCompletionAndSyncOneRing(cleanUserText, baselineModels);
       const sendBtn = findSendButton();
       if (sendBtn) {
         sendBtn.click();
@@ -624,13 +733,13 @@
   }
 
   function shouldAutoEnhanceSubmit(editor) {
-    if (bypassNextSubmit || isHandlingSubmit) return false;
-    if (!autoMention && !autoRecallOnStart) return false;
-    if (!editor || !isFreshConversation()) return false;
+    if (bypassNextSubmit || isHandlingSubmit || !editor) return false;
     const text = getEditorText(editor).trim();
     if (!text) return false;
-    const needsMention = autoMention && enhanceConnector && !text.includes("@");
-    const needsRecall = autoRecallOnStart && !text.includes("[VCP 主动记忆召回");
+    const fresh = isFreshConversation();
+    const needsMention = fresh && autoMention && enhanceConnector && !text.includes("@");
+    const needsRecall = !text.includes("[VCP 主动记忆召回")
+      && (memoryMode === "every_turn" || (memoryMode === "first_turn" && fresh));
     return Boolean(needsMention || needsRecall);
   }
 
@@ -654,6 +763,9 @@
       event.preventDefault();
       event.stopImmediatePropagation();
       void handleAutoEnhanceBeforeSubmit(editor);
+    } else if (!bypassNextSubmit && autoSyncOneRing) {
+      const cleanUserText = extractQueryFromEditor(editor);
+      if (cleanUserText) watchTurnCompletionAndSyncOneRing(cleanUserText, getModelResponseNodes().length);
     }
   }, true);
 
@@ -667,6 +779,9 @@
       event.preventDefault();
       event.stopImmediatePropagation();
       void handleAutoEnhanceBeforeSubmit(editor);
+    } else if (!bypassNextSubmit && autoSyncOneRing && editor) {
+      const cleanUserText = extractQueryFromEditor(editor);
+      if (cleanUserText) watchTurnCompletionAndSyncOneRing(cleanUserText, getModelResponseNodes().length);
     }
   }, true);
 
@@ -679,7 +794,9 @@
     enhanceConnector = enh.connector;
     memoryAgent = enh.memoryAgent;
     autoMention = enh.autoMention;
-    autoRecallOnStart = enh.autoRecallOnStart;
+    memoryMode = enh.memoryMode;
+    autoSyncOneRing = enh.autoSyncOneRing;
+    injectPersonaOnStart = enh.injectPersonaOnStart;
     showCapsule = enh.showCapsule;
 
     observer.disconnect();

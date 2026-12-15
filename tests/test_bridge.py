@@ -460,10 +460,25 @@ class NativeHostTests(unittest.TestCase):
         ensure_parsed = native_host.read_request(ensure_stream)
         self.assertEqual(ensure_parsed, {"action": "ensure_online", "mount_path": "/vcp"})
 
-        recall_raw = json.dumps({"action": "recall_memory", "query": "昨天做了啥", "agent_name": "DeepSeekOfficial"}).encode("utf-8")
+        recall_raw = json.dumps({
+            "action": "recall_memory",
+            "query": "昨天做了啥",
+            "agent_name": "DeepSeekOfficial",
+            "conversation": [{"role": "user", "content": "hi"}],
+        }).encode("utf-8")
         recall_stream = io.BytesIO(struct.pack("<I", len(recall_raw)) + recall_raw)
         recall_parsed = native_host.read_request(recall_stream)
         self.assertEqual(recall_parsed["action"], "recall_memory")
+
+        rec_or_raw = json.dumps({
+            "action": "record_onering",
+            "agent_name": "DeepSeekOfficial",
+            "user_text": "u",
+            "assistant_text": "a",
+        }).encode("utf-8")
+        rec_or_stream = io.BytesIO(struct.pack("<I", len(rec_or_raw)) + rec_or_raw)
+        rec_or_parsed = native_host.read_request(rec_or_stream)
+        self.assertEqual(rec_or_parsed["action"], "record_onering")
 
         bad_raw = b'{"action":"status","action":"stop"}'
         bad_stream = io.BytesIO(struct.pack("<I", len(bad_raw)) + bad_raw)
@@ -773,6 +788,61 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("[VCP 主动记忆召回 · Nova]", rec["summaryText"])
                 self.assertIn("记忆命中", rec["summaryText"])
                 self.assertIn("流水", rec["summaryText"])
+            finally:
+                await client.aclose()
+
+    async def test_native_rag_expanded_text_and_meta_formula_recall(self) -> None:
+        captured_recall: list[dict] = []
+
+        async def rag_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            if request.url.path == "/v1/human/tool" and body["name"] == "AntigravityBridge":
+                cmd = body["arguments"].get("command")
+                if cmd == "recall":
+                    captured_recall.append(body["arguments"])
+                    return httpx.Response(200, json={
+                        "status": "success",
+                        "result": json.dumps({
+                            "agentName": "Nova",
+                            "source": "vcp-native-rag",
+                            "expandedText": "时间线：2026-12-14 完成 VCPChat 同步记忆对接。",
+                            "metaFormula": "$$势陷[同步记忆->RiverMemo]$$",
+                        }),
+                    })
+                if cmd == "read":
+                    return httpx.Response(200, json={"status": "success", "result": json.dumps({"messages": [{"id": 7, "content": "跨端对话流水"}]})})
+            return httpx.Response(404)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            studio = Path(tmp) / "studio"
+            (studio / "agents").mkdir(parents=True)
+            (studio / "agents" / "registry.json").write_text(json.dumps({
+                "activeAgent": "Nova",
+                "agents": [{
+                    "name": "Nova",
+                    "maid": "Nova",
+                    "diaries": ["Nova"],
+                    "nativeRagBridgeEnabled": True,
+                    "nativeRagIncludeMetaV3": True,
+                    "nativeRagIncludeTdb": True,
+                    "nativeRagIncludeMetaV2": True,
+                    "nativeRagIncludeTimeline": True,
+                }],
+            }), encoding="utf-8")
+            settings = VcpSettings(memory_token="m", human_tool_token="h", studio_root=studio)
+            client = VcpBridgeClient(settings, transport=httpx.MockTransport(rag_handler))
+            try:
+                res = await client.recall_memory(
+                    query="继续昨天",
+                    include_persona=False,
+                    conversation=[{"role": "user", "content": "前一句"}, {"role": "assistant", "content": "收到"}],
+                )
+                self.assertEqual(len(captured_recall), 1)
+                self.assertTrue(captured_recall[0]["includeTimeline"])
+                self.assertEqual(len(captured_recall[0]["conversation"]), 3)
+                self.assertIn("$$势陷[同步记忆->RiverMemo]$$", res["summaryText"])
+                self.assertIn("时间线：2026-12-14", res["summaryText"])
+                self.assertIn("跨端对话流水", res["summaryText"])
             finally:
                 await client.aclose()
 

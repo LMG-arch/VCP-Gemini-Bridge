@@ -125,6 +125,15 @@
           <input id="memory-agent" class="input" type="text" placeholder="如 DeepSeekOfficial（留空自动读取）" autocomplete="off" spellcheck="false">
         </div>
 
+        <div class="field">
+          <label class="field-label" for="memory-mode">VCP 记忆同步模式（对齐 VCPChat 体验）</label>
+          <select id="memory-mode" class="input">
+            <option value="every_turn">每轮动态召回 VCP 记忆（推荐 · 对齐 VCPChat）</option>
+            <option value="first_turn">仅新对话首句自动召回记忆</option>
+            <option value="manual">仅手动召唤 (Alt+M / MCP 工具)</option>
+          </select>
+        </div>
+
         <label class="toggle-row" for="auto-mention">
           <span class="toggle-label">新对话首句自动挂载 <code>@连接器</code>（免每次重输）</span>
           <span class="switch">
@@ -133,10 +142,18 @@
           </span>
         </label>
 
-        <label class="toggle-row" for="auto-recall">
-          <span class="toggle-label">新对话首句自动直召 VCP 记忆（随时可按 <code>Alt+M</code> 召唤）</span>
+        <label class="toggle-row" for="auto-sync-onering">
+          <span class="toggle-label">每轮回复结束后自动同步回写 OneRing 跨端流水</span>
           <span class="switch">
-            <input id="auto-recall" type="checkbox" checked>
+            <input id="auto-sync-onering" type="checkbox" checked>
+            <span class="switch-track" aria-hidden="true"></span>
+          </span>
+        </label>
+
+        <label class="toggle-row" for="inject-persona">
+          <span class="toggle-label">新对话首轮同步注入 VCP 角色核心定位</span>
+          <span class="switch">
+            <input id="inject-persona" type="checkbox" checked>
             <span class="switch-track" aria-hidden="true"></span>
           </span>
         </label>

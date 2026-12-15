@@ -327,13 +327,14 @@ def build_app(
     mcp = FastMCP(
         "VCP Gemini Bridge",
         instructions=(
-            "你已连接到用户的本机 VCPToolBox 记忆与工具生态。\n"
-            "【主动使用 VCP 记忆铁律】\n"
-            "1. 每当用户提及过往项目、历史决策、个人偏好、旧配置，或用户要求“回忆/查记忆/用 VCP 记忆/接续之前对话”时，"
-            "必须先主动调用 vcp_recall_memory(query=关键问题, agent_name=可选角色名) 一次性召回 VCP 长期日记记忆（RiverMemo/原生 RAG/BM25 兜底）与 OneRing 跨端近期流水，严禁凭空猜测；\n"
-            "2. 若需完整加载某位 VCP 角色（人设 + 跨端短期流水 + 可选记忆），调用 vcp_activate_agent（agent_name 留空则自动选用当前默认活跃角色）；\n"
-            "3. 需要精细筛选日记本/标签/元思维池时调 vcp_memory_search 或 vcp_diary_search；重要决策或开发收口后用 vcp_diary_write 与 vcp_onering_sync 沉淀记忆；\n"
-            "4. V工程协同用 vcp_projectforge；其他 VCP 插件先用 vcp_list_tools / vcp_get_tool_detail 查参数，再用 vcp_call_tool 执行。"
+            "你已连接到用户的本机 VCPToolBox 完整记忆与工具生态（对齐 VCPChat 体验）。\n"
+            "【VCPChat 同步记忆闭环铁律】\n"
+            "1. 主动读记忆：每当用户提及过往项目、历史决策、个人偏好、旧配置，或你发现输入中尚未包含相关背景时，"
+            "必须优先调用 vcp_recall_memory(query=关键问题, agent_name=可选角色名) 一次性召回 VCP 原生 RAG（含元思考拓扑/TimeLine/TDB知识库）、RiverMemo 长期记忆、BM25 兜底与 OneRing 跨端流水；严禁凭空猜测或脑补历史。\n"
+            "2. 深度因果调查：需要追溯跨多篇日记的完整时间演进链时，可调 vcp_call_tool(tool_name='LightMemo', arguments={'command': 'investigate', 'query': ...}) 或 vcp_diary_search。\n"
+            "3. 加载完整角色：首次切换或需要完整系统人设时，调 vcp_activate_agent（agent_name 留空则自动选用当前默认活跃角色）。\n"
+            "4. 主动写日记闭环：当本轮产生重要工程结论、排障根因、规则对齐或值得长期跨会话复用的知识结晶时，务必在回复收口前主动调用 vcp_diary_write 写入 DailyNote（一事一记、高信息密度、Tag 紧贴因果链），并在必要时用 vcp_onering_sync 补录精炼跨端摘要。\n"
+            "5. V工程协同用 vcp_projectforge；其他 VCP 插件先用 vcp_list_tools / vcp_get_tool_detail 查参数，再用 vcp_call_tool 执行。"
         ),
         stateless_http=True,
         json_response=True,

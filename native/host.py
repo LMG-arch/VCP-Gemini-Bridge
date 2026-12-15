@@ -26,8 +26,8 @@ PORT = 18770
 PROXY = f"http://127.0.0.1:{PORT}"
 SHUTDOWN_ROUTE = "/local/shutdown"
 STATUS_ROUTE = "/local/status"
-MAX_FRAME = 8192
-ACTIONS = {"status", "start", "stop", "copy_url", "funnel_on", "funnel_off", "ensure_online", "recall_memory"}
+MAX_FRAME = 32768
+ACTIONS = {"status", "start", "stop", "copy_url", "funnel_on", "funnel_off", "ensure_online", "recall_memory", "record_onering"}
 HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net", re.ASCII)
 MOUNT_PATH_RE = re.compile(r"(?:/[a-z0-9_-]{1,32})*")
 CONFLICT = f"端口 {PORT} 已被本宿主无法验证的其他进程占用。"
@@ -682,6 +682,15 @@ def run_recall_memory(request):
     except (TypeError, ValueError):
         max_chars = 3600
 
+    raw_conv = request.get("conversation")
+    conv_list = []
+    if isinstance(raw_conv, list):
+        for msg in raw_conv[-8:]:
+            if isinstance(msg, dict) and msg.get("role") in {"user", "assistant"}:
+                content = str(msg.get("content") or "").strip()[:800]
+                if content:
+                    conv_list.append({"role": msg["role"], "content": content})
+
     async def _run():
         settings = load_vcp_settings()
         client = VcpBridgeClient(settings)
@@ -692,6 +701,7 @@ def run_recall_memory(request):
                 k=k_opt,
                 include_onering=include_onering,
                 include_persona=include_persona,
+                conversation=conv_list or None,
                 max_chars=max_chars,
             )
         finally:
@@ -710,10 +720,63 @@ def run_recall_memory(request):
         raise HostError(str(exc)) from None
 
 
+def _compact_onering_text(raw: str, max_chars: int = 1600) -> str:
+    """精炼网页端对话文本并折叠超长代码块，避免冗长日志灌入 OneRing。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"```[\s\S]*?```", "[代码块已折叠]", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
+
+
+def run_record_onering(request):
+    """自动将网页端 Gemini 本轮问答同步写入 OneRing 跨端流水（frontendSource=GeminiWeb）。"""
+    import asyncio
+    sys.path.insert(0, str(PROJECT))
+    from vcp_client import VcpBridgeClient, VcpClientError, _resolve_effective_agent
+    from vcp_config import ConfigError, load_agents, load_vcp_settings
+
+    agent_name = str(request.get("agent_name") or "").strip()[:120]
+    user_text = _compact_onering_text(request.get("user_text") or "", 1500)
+    assistant_text = _compact_onering_text(request.get("assistant_text") or "", 1800)
+    frontend_source = str(request.get("frontend_source") or "GeminiWeb").strip()[:48] or "GeminiWeb"
+    if not user_text and not assistant_text:
+        return {"ok": False, "message": "无有效内容可同步 OneRing。"}
+
+    async def _run():
+        settings = load_vcp_settings()
+        target_name = agent_name
+        if not target_name:
+            agents_state = load_agents(settings)
+            eff = _resolve_effective_agent(agents_state, None)
+            target_name = eff["name"] if eff else ""
+        if not target_name:
+            raise HostError("未配置默认活跃 VCP 角色，跳过 OneRing 同步。")
+        client = VcpBridgeClient(settings)
+        try:
+            return await client.onering_sync(
+                agent_name=target_name,
+                user_text=user_text,
+                assistant_text=assistant_text,
+                frontend_source=frontend_source,
+            )
+        finally:
+            await client.aclose()
+
+    try:
+        res = asyncio.run(_run())
+        return {"ok": True, "result": res}
+    except (ConfigError, VcpClientError) as exc:
+        raise HostError(str(exc)) from None
+
+
 def dispatch(request):
     action = request["action"]
     if action == "recall_memory":
         return run_recall_memory(request)
+    if action == "record_onering":
+        return run_record_onering(request)
     req_mount = request.get("mount_path", "/vcp")
     exe = tailscale_path()
     with operation_lock(), running_server(stopping=action == "stop") as (server, handle):
@@ -872,7 +935,9 @@ def read_request(stream):
     if action == "start":
         allowed.add("secrets_file")
     elif action == "recall_memory":
-        allowed = {"action", "query", "agent_name", "include_onering", "include_persona", "k", "max_chars"}
+        allowed = {"action", "query", "agent_name", "include_onering", "include_persona", "k", "max_chars", "conversation"}
+    elif action == "record_onering":
+        allowed = {"action", "agent_name", "user_text", "assistant_text", "frontend_source"}
     if request.keys() - allowed:
         raise HostError("包含未允许的参数字段。")
     if "mount_path" in request:
@@ -881,6 +946,13 @@ def read_request(stream):
         file_path_checked(request["secrets_file"])
     if action == "recall_memory":
         for str_key in ("query", "agent_name"):
+            val = request.get(str_key)
+            if val is not None and not isinstance(val, str):
+                raise HostError(f"参数 {str_key} 必须为字符串。")
+        if "conversation" in request and request["conversation"] is not None and not isinstance(request["conversation"], list):
+            raise HostError("参数 conversation 必须为列表。")
+    elif action == "record_onering":
+        for str_key in ("agent_name", "user_text", "assistant_text", "frontend_source"):
             val = request.get(str_key)
             if val is not None and not isinstance(val, str):
                 raise HostError(f"参数 {str_key} 必须为字符串。")

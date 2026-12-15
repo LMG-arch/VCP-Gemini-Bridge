@@ -70,6 +70,7 @@ browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       agent_name: String(message.agentName || "").slice(0, 120),
       include_onering: message.includeOneRing !== false,
       include_persona: message.includePersona === true,
+      conversation: Array.isArray(message.conversation) ? message.conversation.slice(-8) : [],
       max_chars: Number(message.maxChars || 3200),
     })
       .then(sendResponse)
@@ -77,6 +78,23 @@ browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({
           ok: false,
           message: err?.message || "VCP 记忆召回失败",
+        });
+      });
+    return true;
+  }
+
+  if (message.type === "vcp:record_onering") {
+    callNative("record_onering", {
+      agent_name: String(message.agentName || "").slice(0, 120),
+      user_text: String(message.userText || "").slice(0, 2000),
+      assistant_text: String(message.assistantText || "").slice(0, 2400),
+      frontend_source: "GeminiWeb",
+    })
+      .then(sendResponse)
+      .catch((err) => {
+        sendResponse({
+          ok: false,
+          message: err?.message || "OneRing 同步失败",
         });
       });
     return true;
