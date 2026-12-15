@@ -139,6 +139,10 @@ def _summarize_mcp_call(func_name: str, kwargs: dict[str, Any], result: Any, err
         ag = kwargs.get("agent_name") or (result.get("agentName") if isinstance(result, dict) else "") or "默认角色"
         q = str(kwargs.get("query") or "")[:36]
         target_hint = f"{ag} · {q}" if q else f"{ag}（近期流水）"
+    elif func_name == "vcp_save_memory":
+        ag = kwargs.get("agent_name") or (result.get("agentName") if isinstance(result, dict) else "") or "默认角色"
+        t = str(kwargs.get("title") or "").strip()[:28]
+        target_hint = f"{ag} · {t}" if t else f"{ag}（双轨同步）"
     elif kwargs.get("agent_name"):
         target_hint = f"Agent={kwargs['agent_name']}"
     elif kwargs.get("tool_name"):
@@ -323,18 +327,18 @@ def build_app(
     state_dir: Path | None = None,
     shutdown_cb: Any = None,
 ) -> SecretEndpoint:
-    """构建带 14 个 VCP MCP 工具的 Streamable HTTP 应用。"""
+    """构建带 15 个 VCP MCP 工具与快捷 Prompts 的 Streamable HTTP 应用。"""
     mcp = FastMCP(
         "VCP Gemini Bridge",
         instructions=(
-            "你已连接到用户的本机 VCPToolBox 完整记忆与工具生态（对齐 VCPChat 体验）。\n"
-            "【VCPChat 同步记忆闭环铁律】\n"
-            "1. 主动读记忆：每当用户提及过往项目、历史决策、个人偏好、旧配置，或你发现输入中尚未包含相关背景时，"
-            "必须优先调用 vcp_recall_memory(query=关键问题, agent_name=可选角色名) 一次性召回 VCP 原生 RAG（含元思考拓扑/TimeLine/TDB知识库）、RiverMemo 长期记忆、BM25 兜底与 OneRing 跨端流水；严禁凭空猜测或脑补历史。\n"
-            "2. 深度因果调查：需要追溯跨多篇日记的完整时间演进链时，可调 vcp_call_tool(tool_name='LightMemo', arguments={'command': 'investigate', 'query': ...}) 或 vcp_diary_search。\n"
-            "3. 加载完整角色：首次切换或需要完整系统人设时，调 vcp_activate_agent（agent_name 留空则自动选用当前默认活跃角色）。\n"
-            "4. 主动写日记闭环：当本轮产生重要工程结论、排障根因、规则对齐或值得长期跨会话复用的知识结晶时，务必在回复收口前主动调用 vcp_diary_write 写入 DailyNote（一事一记、高信息密度、Tag 紧贴因果链），并在必要时用 vcp_onering_sync 补录精炼跨端摘要。\n"
-            "5. V工程协同用 vcp_projectforge；其他 VCP 插件先用 vcp_list_tools / vcp_get_tool_detail 查参数，再用 vcp_call_tool 执行。"
+            "你已连接到用户的本机 VCPToolBox 完整记忆与工具生态（移动端/网页端通用纯 MCP 模式）。\n"
+            "【VCPChat 同级记忆闭环铁律】\n"
+            "1. 开局唤醒与角色记忆：首轮对话可直接调用 `vcp_recall_memory(query=用户首问, include_persona=True)` 一次取回默认 VCP 角色定位、长期记忆与 OneRing 跨端流水；若需完整原版人设可调 `vcp_activate_agent`（`agent_name` 留空即自动选用默认活跃角色）。\n"
+            "2. 多轮动态主动召回：后续每当用户切换话题、提及历史项目/偏好/人名/旧配置或出现未明上下文时，"
+            "务必先主动调用 `vcp_recall_memory(query=本轮关键词, conversation_context=前几轮要点)` 召唤 VCP 原生 RAG（含元思考拓扑/TimeLine/TDB）、RiverMemo 与 OneRing 流水；需要深查时间因果演进时传 `deep=True`（触发 LightMemo 调查）。严禁凭空猜测或脑补历史！\n"
+            "3. 一键写回闭环：当对话达成重要结论、确立长期偏好/规则、排障收口或跨端信息值得保留时，"
+            "务必在回复前/末尾主动调用 `vcp_save_memory(content=..., tags=[...], user_summary=..., assistant_summary=...)` 一次并发写入 DailyNote 长期日记与 OneRing 跨端流水。\n"
+            "4. V工程协同用 `vcp_projectforge`；其他 VCP 插件先用 `vcp_list_tools` / `vcp_get_tool_detail` 查参数，再用 `vcp_call_tool` 执行。"
         ),
         stateless_http=True,
         json_response=True,
@@ -430,29 +434,56 @@ def build_app(
         include_onering: bool = True,
         onering_limit: int = 8,
         query: str = "",
+        compact: bool = True,
     ) -> dict[str, Any]:
-        """加载指定 VCP Agent（留空则自动选用当前默认活跃角色）的人设铁律、OneRing 跨端近期流水，以及可选的初始记忆召回。"""
-        return await client.activate_agent(
+        """[角色与开局] 加载指定（或留空使用默认）VCP Agent 的人设铁律、OneRing 跨端近期流水与可选记忆召回；默认开启 compact 瘦身以加快移动端响应。"""
+        data = await client.activate_agent(
             agent_name=agent_name,
             include_onering=include_onering,
             onering_limit=onering_limit,
             query=query,
         )
+        if not compact:
+            return data
+        ring = data.get("oneRing")
+        compact_ring = None
+        if isinstance(ring, dict):
+            msgs = ring.get("messages") if isinstance(ring.get("messages"), list) else []
+            compact_ring = {
+                "memoSummary": str((ring.get("memo") or {}).get("summary") or "")[:600],
+                "recent": [
+                    f"[{str(m.get('timestamp') or '')[-8:]} {m.get('senderName') or m.get('role')}@{m.get('frontendSource') or 'VCP'}] {str(m.get('content') or '')[:200]}"
+                    for m in msgs[-6:]
+                    if isinstance(m, dict)
+                ],
+            }
+        return {
+            "agent": data.get("agent"),
+            "persona": data.get("persona"),
+            "oneRing": compact_ring,
+            "oneRingError": data.get("oneRingError"),
+            "memoryRecall": data.get("memoryRecall"),
+            "memoryError": data.get("memoryError"),
+            "nextStepHint": "对话出现新线索或需要跨端历史时调用 vcp_recall_memory；重要收口时调用 vcp_save_memory 同步日记与 OneRing。",
+        }
 
     @vcp_tool(read_only=True)
     async def vcp_recall_memory(
         query: str = "",
         agent_name: str = "",
-        diaries: list[str] = Field(default_factory=list),
-        k: int = 0,
+        conversation_context: str = "",
+        deep: bool = False,
         include_onering: bool = True,
         onering_limit: int = 6,
         include_persona: bool = False,
+        diaries: list[str] = Field(default_factory=list),
+        k: int = 0,
         mode: str = "auto",
         max_chars: int = 9000,
+        raw_detail: bool = False,
     ) -> dict[str, Any]:
-        """主动召唤 VCP 长期日记记忆（RiverMemo/原生 RAG/BM25 兜底）与 OneRing 跨端近期流水。agent_name 留空时自动使用当前默认角色。"""
-        return await client.recall_memory(
+        """[首要记忆工具] 主动召唤 VCP 原生 RAG（元思考/TimeLine/TDB）、RiverMemo 长期记忆与 OneRing 跨端流水；支持传 conversation_context 提升连贯性、deep=True 启用 LightMemo 因果调查、include_persona=True 首轮一并带人设。agent_name 留空自动用默认角色。"""
+        full = await client.recall_memory(
             query=query,
             agent_name=agent_name,
             diaries=diaries or None,
@@ -460,8 +491,45 @@ def build_app(
             include_onering=include_onering,
             onering_limit=onering_limit,
             include_persona=include_persona,
+            conversation_context=conversation_context,
+            deep=deep,
             mode=mode or "auto",
             max_chars=max_chars,
+        )
+        if raw_detail:
+            return full
+        return {
+            "agentName": full.get("agentName"),
+            "query": full.get("query"),
+            "summaryText": full.get("summaryText"),
+            "metaFormula": full.get("metaFormula"),
+            "hitCount": full.get("hitCount"),
+            "oneringCount": full.get("oneringCount"),
+            "errors": full.get("errors"),
+            "nextStepHint": "后续切换新话题或需追问历史时继续调用 vcp_recall_memory；达成关键结论请调用 vcp_save_memory 沉淀。",
+        }
+
+    @vcp_tool(read_only=False)
+    async def vcp_save_memory(
+        agent_name: str = "",
+        title: str = "",
+        content: str = "",
+        tags: list[str] = Field(default_factory=list),
+        folder: str = "",
+        user_summary: str = "",
+        assistant_summary: str = "",
+        frontend_source: str = "GeminiMobile",
+    ) -> dict[str, Any]:
+        """[一站式记忆写回] 单次调用并发保存 DailyNote 长期日记（传 content/tags）与 OneRing 跨端流水（传 user_summary/assistant_summary）。agent_name 留空自动选用默认角色，适合手机端减少授权轮次。"""
+        return await client.save_memory(
+            agent_name=agent_name,
+            folder=folder,
+            title=title,
+            content=content,
+            tags=tags or None,
+            user_summary=user_summary,
+            assistant_summary=assistant_summary,
+            frontend_source=frontend_source or "GeminiMobile",
         )
 
     @vcp_tool(read_only=True)
@@ -644,6 +712,25 @@ def build_app(
             detail=detail,
         )
         return result if isinstance(result, dict) else {"result": format_result_text(result)}
+
+    @mcp.prompt()
+    def vcp_memory_session(agent_name: str = "", topic: str = "") -> str:
+        """一键开启与 VCPChat 同步的记忆会话（自动唤醒默认角色、召唤记忆并启用收口写回）。"""
+        target = agent_name.strip() or "当前默认活跃角色"
+        topic_hint = f"当前主题：{topic.strip()}" if topic.strip() else "请先了解近期跨端上下文"
+        return (
+            f"请立即调用 `vcp_recall_memory`（agent_name='{agent_name.strip()}', include_persona=True, "
+            f"query='{topic.strip() or '近期工作与重要上下文'}'）加载【{target}】的 VCP 人设、长期日记与 OneRing 跨端流水。"
+            f"{topic_hint}。在后续对话中遇到历史背景请主动再调 `vcp_recall_memory`，形成重要结论请用 `vcp_save_memory` 写回 VCP。"
+        )
+
+    @mcp.prompt()
+    def vcp_deep_recall(query: str, agent_name: str = "") -> str:
+        """深度调查指定问题在 VCP 日记库中的完整时间线与因果记忆。"""
+        return (
+            f"请立即调用 `vcp_recall_memory`（query='{query.strip()}', agent_name='{agent_name.strip()}', "
+            "deep=True）启用 LightMemo 因果调查与 RiverMemo 关联记忆，严格依据召回实文回答。"
+        )
 
     streamable_app = mcp.streamable_http_app()
     orig_lifespan = streamable_app.router.lifespan_context

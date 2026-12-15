@@ -361,7 +361,7 @@ class McpServerAsgiTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(init_res.headers.get("cache-control"), "no-store")
                         self.assertEqual(init_res.json()["result"]["serverInfo"]["name"], "VCP Gemini Bridge")
 
-                    # 3. tools/list 校验 14 个工具且无 anyOf/oneOf
+                    # 3. tools/list 校验 15 个工具且无 anyOf/oneOf
                     list_res = await http.post(
                         f"/mcp/{key.decode()}",
                         headers=mcp_headers,
@@ -369,8 +369,10 @@ class McpServerAsgiTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(list_res.status_code, 200)
                     tools = list_res.json()["result"]["tools"]
-                    self.assertEqual(len(tools), 14)
-                    self.assertIn("vcp_recall_memory", {t["name"] for t in tools})
+                    self.assertEqual(len(tools), 15)
+                    tool_names = {t["name"] for t in tools}
+                    self.assertIn("vcp_recall_memory", tool_names)
+                    self.assertIn("vcp_save_memory", tool_names)
                     for tool in tools:
                         schema_text = json.dumps(tool["inputSchema"])
                         self.assertNotIn("anyOf", schema_text, f"{tool['name']} schema contains anyOf")
@@ -843,6 +845,59 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("$$势陷[同步记忆->RiverMemo]$$", res["summaryText"])
                 self.assertIn("时间线：2026-12-14", res["summaryText"])
                 self.assertIn("跨端对话流水", res["summaryText"])
+            finally:
+                await client.aclose()
+
+    async def test_deep_recall_lightmemo_and_one_call_save_memory(self) -> None:
+        recorded_tools: list[tuple[str, dict]] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            if request.url.path == "/v1/memory/search":
+                return httpx.Response(200, json={"direct": [{"diary": "VCP开发", "file": "m.txt", "text": "向量命中", "score": 0.88}]})
+            if request.url.path == "/v1/human/tool":
+                recorded_tools.append((body["name"], body["arguments"]))
+                if body["name"] == "LightMemo":
+                    return httpx.Response(200, json={"status": "success", "markdown": "时间线：因果链还原成功"})
+                if body["name"] == "AntigravityBridge" and body["arguments"].get("command") == "read":
+                    return httpx.Response(200, json={"status": "success", "result": json.dumps({"messages": [{"id": 1, "content": "手机前情"}]})})
+                return httpx.Response(200, json={"status": "success", "tool_call_record_id": "tcr-save-1"})
+            return httpx.Response(404)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            studio = Path(tmp) / "studio"
+            (studio / "agents").mkdir(parents=True)
+            (studio / "agents" / "registry.json").write_text(json.dumps({
+                "activeAgent": "DeepSeekOfficial",
+                "agents": [{
+                    "name": "DeepSeekOfficial",
+                    "maid": "DeepSeek",
+                    "diaries": ["VCP开发", "公共的知识"],
+                    "autoDiaryEnabled": True,
+                }],
+            }), encoding="utf-8")
+            settings = VcpSettings(memory_token="m", human_tool_token="h", studio_root=studio)
+            client = VcpBridgeClient(settings, transport=httpx.MockTransport(handler))
+            try:
+                rec = await client.recall_memory(
+                    query="端口问题",
+                    conversation_context="刚才聊过手机连 MCP",
+                    deep=True,
+                )
+                self.assertIn("LightMemo 深度因果调查", rec["summaryText"])
+                self.assertIn("因果链还原成功", rec["summaryText"])
+                self.assertTrue(any(name == "LightMemo" and args["command"] == "investigate" for name, args in recorded_tools))
+
+                saved = await client.save_memory(
+                    title="手机MCP验证",
+                    content="完成移动端一键记忆写回",
+                    user_summary="测试手机保存",
+                    assistant_summary="已同步日记与OneRing",
+                )
+                self.assertEqual(saved["agentName"], "DeepSeekOfficial")
+                self.assertIsNone(saved["errors"])
+                self.assertTrue(any(name == "DailyNote" and args["command"] == "create" for name, args in recorded_tools))
+                self.assertTrue(any(name == "AntigravityBridge" and args["command"] == "record" for name, args in recorded_tools))
             finally:
                 await client.aclose()
 

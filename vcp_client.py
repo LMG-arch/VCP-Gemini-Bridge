@@ -149,7 +149,8 @@ def _format_recall_summary(
     query: str,
     memory_data: Any,
     diary_fallback: Any,
-    one_ring_data: Any,
+    light_memo_data: Any = None,
+    one_ring_data: Any = None,
     persona_text: str = "",
     max_chars: int = 3600,
 ) -> str:
@@ -189,6 +190,15 @@ def _format_recall_summary(
                 sections.append("### 日记关键词检索补充\n" + "\n".join(fb_lines))
         elif isinstance(diary_fallback.get("result"), str) and diary_fallback["result"].strip():
             sections.append("### 日记关键词检索补充\n" + diary_fallback["result"].strip()[:900])
+
+    if isinstance(light_memo_data, dict):
+        lm_content = str(light_memo_data.get("markdown") or light_memo_data.get("report") or light_memo_data.get("result") or "").strip()
+        if not lm_content and isinstance(light_memo_data.get("content"), list) and light_memo_data["content"]:
+            first = light_memo_data["content"][0]
+            if isinstance(first, dict):
+                lm_content = str(first.get("text") or "").strip()
+        if lm_content:
+            sections.append("### LightMemo 深度因果调查\n" + lm_content[:1400])
 
     if isinstance(one_ring_data, dict):
         memo_summary = str((one_ring_data.get("memo") or {}).get("summary") or "").strip()
@@ -265,7 +275,7 @@ class VcpBridgeClient:
         retry_on_read_error: bool = False,
     ) -> httpx.Response:
         """发送 JSON POST 请求；区分连不通/通信中断/超时语义，并仅对显式幂等调用做瞬断短重试。"""
-        attempts = 2 if retry_on_read_error else 1
+        attempts = 3 if retry_on_read_error else 1
         for attempt in range(attempts):
             client = self._get_http_client()
             try:
@@ -281,7 +291,7 @@ class VcpBridgeClient:
                 raise VcpClientError(f"无法连接{service_label}（服务可能未启动或端口不可达）。") from None
             except (httpx.ReadError, httpx.RemoteProtocolError) as exc:
                 if attempt + 1 < attempts:
-                    await asyncio.sleep(0.3)
+                    await asyncio.sleep(0.3 * (attempt + 1))
                     continue
                 raise VcpClientError(
                     f"与{service_label}通信中断（{type(exc).__name__}，后端可能正在重启）。"
@@ -617,14 +627,19 @@ class VcpBridgeClient:
         resolved_diaries = [
             str(item).strip() for item in (diaries or (agent.get("diaries") if agent else []) or []) if str(item).strip()
         ]
-        if not resolved_diaries:
+        if not diaries:
             avail_diaries = list_available_diaries(self.settings)
-            fallback_candidates = []
-            if agent:
-                maid = str(agent.get("maid") or agent.get("name") or "").strip()
-                fallback_candidates.extend([maid, f"{maid}的知识"])
-            fallback_candidates.extend(["公共的知识", "公共的日常"])
-            resolved_diaries = [d for d in dict.fromkeys(fallback_candidates) if d and d in avail_diaries]
+            if avail_diaries:
+                extra_candidates = []
+                if agent:
+                    maid = str(agent.get("maid") or agent.get("name") or "").strip()
+                    ag_name = str(agent.get("name") or "").strip()
+                    extra_candidates.extend([maid, f"{maid}的知识", ag_name, f"{ag_name}的知识"])
+                if not resolved_diaries:
+                    extra_candidates.extend(["公共的知识", "公共的日常"])
+                for d in extra_candidates:
+                    if d and d in avail_diaries and d not in resolved_diaries:
+                        resolved_diaries.append(d)
         if not resolved_diaries:
             raise VcpClientError("未指定日记本 diaries，且未匹配到绑定日记本的 VCP Agent。")
 
@@ -683,10 +698,12 @@ class VcpBridgeClient:
         onering_limit: int = 6,
         include_persona: bool = False,
         conversation: list[dict[str, str]] | None = None,
+        conversation_context: str = "",
+        deep: bool = False,
         mode: str = "auto",
         max_chars: int = 9000,
     ) -> dict[str, Any]:
-        """一站式主动召唤 VCP 记忆（并发检索原生 RAG/元思考/RiverMemo + OneRing 跨端流水 + 必要时 BM25 兜底）。"""
+        """一站式主动召唤 VCP 记忆（并发检索原生 RAG/元思考/RiverMemo + LightMemo 深度调查 + OneRing + BM25 兜底）。"""
         state = load_agents(self.settings)
         if str(agent_name or "").strip():
             clean_name = sanitize_agent_name(agent_name)
@@ -699,6 +716,12 @@ class VcpBridgeClient:
 
         resolved_name = agent["name"] if agent else ""
         clean_query = str(query or "").strip()
+        effective_conv = list(conversation or [])
+        if not effective_conv and str(conversation_context or "").strip():
+            for line in str(conversation_context).strip().splitlines()[-6:]:
+                cleaned = line.strip()
+                if cleaned:
+                    effective_conv.append({"role": "user", "content": cleaned[:500]})
 
         async def _do_memory() -> tuple[Any, str | None]:
             if not clean_query:
@@ -709,7 +732,7 @@ class VcpBridgeClient:
                     agent_name=resolved_name or None,
                     diaries=diaries,
                     k=k,
-                    conversation=conversation,
+                    conversation=effective_conv or None,
                     mode=mode or "auto",
                     max_chars=max_chars,
                 )
@@ -728,15 +751,40 @@ class VcpBridgeClient:
             except VcpClientError as exc:
                 return None, str(exc)
 
-        (memory_data, memory_error), (one_ring_data, one_ring_error) = await asyncio.gather(
+        async def _do_light_memo() -> tuple[Any, str | None]:
+            if not (deep and clean_query):
+                return None, None
+            avail = list_available_diaries(self.settings)
+            scope_list = [str(d).strip() for d in (diaries or (agent.get("diaries") if agent else []) or []) if str(d).strip()]
+            if not scope_list and avail:
+                maid = str((agent or {}).get("maid") or resolved_name or "").strip()
+                scope_list = [d for d in (maid, f"{maid}的知识", "公共的知识", "公共的日常") if d and d in avail]
+            args: dict[str, Any] = {
+                "command": "investigate",
+                "query": clean_query,
+                "tokenBudget": 10000,
+            }
+            if scope_list:
+                args["folder"] = "|".join(dict.fromkeys(scope_list))
+            else:
+                args["search_all_knowledge_bases"] = True
+            try:
+                raw_lm = await self.call_human_tool("LightMemo", args, timeout_seconds=18.0, retry_on_read_error=True)
+                return unwrap_tool_payload(raw_lm), None
+            except VcpClientError as exc:
+                return None, str(exc)
+
+        (memory_data, memory_error), (one_ring_data, one_ring_error), (light_memo_data, light_memo_error) = await asyncio.gather(
             _do_memory(),
             _do_onering(),
+            _do_light_memo(),
         )
 
         # 若语义记忆未命中或异常，自动使用 DailyNoteSearcher BM25 兜底补充
         diary_fallback: Any = None
         diary_fallback_error: str | None = None
-        if clean_query and not _extract_memory_snippets(memory_data, max_items=1):
+        mem_snippets = _extract_memory_snippets(memory_data, max_items=6)
+        if clean_query and not mem_snippets and not light_memo_data:
             try:
                 target_folder = ""
                 if diaries:
@@ -762,6 +810,7 @@ class VcpBridgeClient:
             for key, val in {
                 "memory": memory_error,
                 "oneRing": one_ring_error,
+                "lightMemo": light_memo_error,
                 "diaryFallback": diary_fallback_error,
             }.items()
             if val
@@ -771,18 +820,104 @@ class VcpBridgeClient:
             query=clean_query,
             memory_data=memory_data,
             diary_fallback=diary_fallback,
+            light_memo_data=light_memo_data,
             one_ring_data=one_ring_data,
             persona_text=persona_text,
             max_chars=min(4800, max(1200, int(max_chars))),
         )
+        meta_formula = str(memory_data.get("metaFormula") or "").strip() if isinstance(memory_data, dict) else ""
+        onering_msgs = one_ring_data.get("messages") if isinstance(one_ring_data, dict) and isinstance(one_ring_data.get("messages"), list) else []
         return {
             "agentName": resolved_name,
             "query": clean_query,
             "summaryText": summary_text,
+            "metaFormula": meta_formula or None,
+            "hitCount": len(mem_snippets),
+            "oneringCount": len(onering_msgs),
             "memory": memory_data,
             "diaryFallback": diary_fallback,
+            "lightMemo": light_memo_data,
             "oneRing": one_ring_data,
             "persona": persona_text or None,
+            "errors": errors or None,
+        }
+
+    async def save_memory(
+        self,
+        *,
+        agent_name: str = "",
+        folder: str = "",
+        title: str = "",
+        content: str = "",
+        tags: list[str] | str | None = None,
+        user_summary: str = "",
+        assistant_summary: str = "",
+        frontend_source: str = "GeminiMobile",
+    ) -> dict[str, Any]:
+        """一站式并发保存长期日记（DailyNote）与跨端短期流水（OneRing），适合移动端少轮次收口。"""
+        state = load_agents(self.settings)
+        if str(agent_name or "").strip():
+            clean_name = sanitize_agent_name(agent_name)
+            agent = _resolve_agent_record(state, clean_name)
+            resolved_name = agent["name"] if agent else clean_name
+        else:
+            agent = _resolve_effective_agent(state, None)
+            resolved_name = agent["name"] if agent else ""
+        if not resolved_name:
+            raise VcpClientError("未指定 agentName 且无默认活跃角色，无法保存记忆。")
+
+        clean_content = str(content or "").strip()
+        clean_user = str(user_summary or "").strip()
+        clean_assistant = str(assistant_summary or "").strip()
+        if not clean_content and not clean_user and not clean_assistant:
+            raise VcpClientError("content 与 user_summary/assistant_summary 至少需提供一项。")
+
+        effective_tags = tags
+        if clean_content and not tags and not re.search(r"(?:^|\n)Tag\s*:", clean_content, flags=re.IGNORECASE):
+            fallback_tags = [resolved_name, "Gemini跨端记忆"]
+            if str(title or "").strip():
+                fallback_tags.insert(0, str(title).strip()[:32])
+            effective_tags = fallback_tags
+
+        async def _save_diary() -> tuple[Any, str | None]:
+            if not clean_content:
+                return None, None
+            try:
+                res = await self.diary_write(
+                    agent_name=resolved_name,
+                    mode="create",
+                    folder=folder,
+                    title=title,
+                    content=clean_content,
+                    tags=effective_tags,
+                )
+                return res, None
+            except VcpClientError as exc:
+                return None, str(exc)
+
+        async def _save_onering() -> tuple[Any, str | None]:
+            if not clean_user and not clean_assistant:
+                return None, None
+            try:
+                res = await self.onering_sync(
+                    agent_name=resolved_name,
+                    user_text=clean_user,
+                    assistant_text=clean_assistant,
+                    frontend_source=frontend_source or "GeminiMobile",
+                )
+                return res, None
+            except VcpClientError as exc:
+                return None, str(exc)
+
+        (diary_res, diary_err), (onering_res, onering_err) = await asyncio.gather(
+            _save_diary(),
+            _save_onering(),
+        )
+        errors = {k: v for k, v in {"diary": diary_err, "oneRing": onering_err}.items() if v}
+        return {
+            "agentName": resolved_name,
+            "diary": diary_res,
+            "onering": onering_res,
             "errors": errors or None,
         }
 

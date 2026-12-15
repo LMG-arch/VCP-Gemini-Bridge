@@ -70,14 +70,15 @@ $ExtensionId = '<替换为32位扩展ID>'
 
 ---
 
-## 三、暴露的 14 个核心 MCP 工具
+## 三、暴露的 15 个核心 MCP 工具
 
 | 工具 | 作用 | 权限类型 |
 | --- | --- | --- |
 | `vcp_get_status` | 探测 VCP 主服、HumanTool、AntigravityBridge、ProjectForge 健康状态与工具规模 | 只读 |
 | `vcp_list_agents` | 列出所有可用的 VCP Agent 角色、默认署名与记忆配置 | 只读 |
-| `vcp_activate_agent` | 唤醒指定或默认活跃 Agent，加载清洗后人设、OneRing 跨端流水与可选初始记忆召回 | 只读 |
-| `vcp_recall_memory` | 一键主动召唤 VCP 长期日记记忆（RiverMemo/原生 RAG + BM25 兜底）与 OneRing 跨端近期流水 | 只读 |
+| `vcp_activate_agent` | 唤醒指定或默认活跃 Agent，支持 `compact` 精简返回人设、OneRing 流水与初始记忆 | 只读 |
+| `vcp_recall_memory` | 首要记忆大脑：并发召唤 VCP 原生 RAG/元思考/RiverMemo、OneRing 流水及可选 `deep=True` LightMemo 因果调查 | 只读 |
+| `vcp_save_memory` | 一站式写回闭环：单次调用并发写入 DailyNote 长期日记与 OneRing 跨端流水（减少手机端授权轮次） | 写入 |
 | `vcp_memory_search` | 双轨 RiverMemo / 原生 RAG 管线检索长期记忆 | 只读 |
 | `vcp_diary_search` | 调用 DailyNoteSearcher（BM25/全文/正则）与 DailyNoteManager 检索或列表日记 | 只读 |
 | `vcp_onering_read` | 读取 OneRingMemo 摘要与近期跨端对话流水 | 只读 |
@@ -106,7 +107,7 @@ $ExtensionId = '<替换为32位扩展ID>'
 
 | 路径 | 说明 |
 | --- | --- |
-| `server.py` | Streamable HTTP MCP 服务端、双路径（`/mcp/<key>` 与 `/vcp/mcp/<key>`）安全网关与 14 个核心 VCP 工具 |
+| `server.py` | Streamable HTTP MCP 服务端、双路径（`/mcp/<key>` 与 `/vcp/mcp/<key>`）安全网关、15 个核心 VCP 工具与快捷 Prompts |
 | `vcp_config.py`、`vcp_client.py` | 配置只读合并、SSRF 端点白名单校验、Agent 人设清洗、插件扫描及 VCP 异步客户端 |
 | `desktop_app.py`、`desktop_server.py`、`desktop_ui/` | 本地桌面端控制设置中心（`127.0.0.1:18771`）与无地址栏独立桌面窗体入口 |
 | `extension/` | Chrome / Edge / Helium 浏览器管理扩展与 Gemini 网页自动确认脚本（见 [INSTALL.md](extension/INSTALL.md)） |
@@ -116,7 +117,20 @@ $ExtensionId = '<替换为32位扩展ID>'
 
 ---
 
-## 六、参考项目与致谢（References & Credits）
+## 六、手机端 Gemini（纯 MCP 无扩展）记忆协同指南
+
+在手机端使用 Gemini App 或手机浏览器时（无法安装桌面浏览器扩展），建议按以下配置获得接近 VCPChat 的连续记忆体验：
+
+1. **桌面端保活配置**：在电脑端桌面控制中心（`127.0.0.1:18771`）进入「VCP 角色中心」点击你的主力角色右上角 **「设为网页默认角色」**，并在「连接与配置」勾选开机静默自启、启动自动拉起与后台保活（12 秒看门狗自动守护），确保手机随时唤醒零断连。
+2. **在 Gemini「已保存的信息（Saved Info）」或「Gem 指令」中固定记忆习惯**（仅需设置一次）：
+   > 每次新开对话或遇到过往项目、个人偏好、历史讨论与新线索时，请先调用 VCP Gemini Bridge 的 `vcp_recall_memory`（首轮传 `include_persona=True`，后续带 `conversation_context` 概括前情，深度追溯传 `deep=True`）；达成重要结论、规则对齐或排障收口时，调用 `vcp_save_memory` 同步写入长期日记与 OneRing 跨端流水。
+3. **手机端少轮次唤醒技巧**：
+   - 首句发 `@VCP Gemini Bridge` 后，同场对话内追问一般无需反复重新 `@`；
+   - `vcp_recall_memory` 与 `vcp_save_memory` 均支持不传 `agent_name` 自动使用你设置好的默认角色，且 `vcp_recall_memory` 默认输出高密度紧凑摘要（约 2 KB），大幅降低移动端延迟。
+
+---
+
+## 七、参考项目与致谢（References & Credits）
 
 本项目的架构设计与生态对接站在了以下优秀开源项目的基础上，特此列出出处并向各位原作者致谢：
 

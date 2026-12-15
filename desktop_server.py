@@ -865,7 +865,7 @@ class DesktopBridgeManager:
                 self.log("warn", f"[{source_tag}] {ts_info.get('message')}")
             return await self.get_full_state(force_ts=True)
 
-    async def watchdog_loop(self, interval: float = 20.0) -> None:
+    async def watchdog_loop(self, interval: float = 12.0) -> None:
         """后台链路守护协程：检测服务或 Funnel 意外掉线时自动修复重连。"""
         try:
             cfg = self._current_config()
