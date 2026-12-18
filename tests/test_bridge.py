@@ -901,6 +901,37 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await client.aclose()
 
+    def test_desktop_app_pythonw_stdio_and_uvicorn_config(self) -> None:
+        import desktop_app
+        import uvicorn
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            orig_out, orig_err = sys.stdout, sys.stderr
+            try:
+                sys.stdout = None
+                sys.stderr = None
+                desktop_app._ensure_stdio_streams(state_dir)
+                self.assertIsNotNone(sys.stdout)
+                self.assertIsNotNone(sys.stderr)
+                self.assertTrue((state_dir / "logs" / "desktop-app.log").is_file())
+                cfg = uvicorn.Config(
+                    lambda scope, receive, send: None,
+                    host="127.0.0.1",
+                    port=18779,
+                    log_config=None,
+                    use_colors=False,
+                )
+                cfg.load()
+            finally:
+                for stream in (sys.stdout, sys.stderr):
+                    if stream not in (orig_out, orig_err, None):
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                sys.stdout, sys.stderr = orig_out, orig_err
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

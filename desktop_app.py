@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -41,12 +42,34 @@ def _is_port_listening(port: int) -> bool:
         return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
+def _ensure_stdio_streams(state_dir: Path) -> None:
+    """在 pythonw.exe 无控制台环境下补全标准输出/错误流，避免 uvicorn 等组件访问 None 崩溃。"""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        logs_dir = state_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        log_file = logs_dir / "desktop-app.log"
+        if log_file.is_file() and log_file.stat().st_size > 2 * 1024 * 1024:
+            backup = logs_dir / "desktop-app.log.bak"
+            if backup.is_file():
+                backup.unlink()
+            log_file.replace(backup)
+        stream = open(log_file, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
 def open_desktop_window(url: str) -> None:
     """以独立无地址栏桌面窗体打开控制中心；找不到 Edge/Chrome 时回退默认浏览器。"""
     browser = _find_chromium_app_browser()
     if browser:
         DESKTOP_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         subprocess.Popen(
             [
                 str(browser),
@@ -59,6 +82,7 @@ def open_desktop_window(url: str) -> None:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            close_fds=True,
             creationflags=flags,
         )
         return
@@ -72,13 +96,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-window", action="store_true", help="仅运行本地控制后端，不自动弹出桌面窗口")
     args = parser.parse_args(argv)
 
+    state_dir = args.state_dir or default_state_dir()
+    _ensure_stdio_streams(state_dir)
+
     url = f"http://127.0.0.1:{args.ui_port}/"
     if _is_port_listening(args.ui_port):
         if not args.no_window:
             open_desktop_window(url)
         return 0
 
-    state_dir = args.state_dir or default_state_dir()
     manager = DesktopBridgeManager(state_dir=state_dir)
     server_ref: dict[str, uvicorn.Server] = {}
 
@@ -99,7 +125,9 @@ def main(argv: list[str] | None = None) -> int:
         host="127.0.0.1",
         port=args.ui_port,
         access_log=False,
+        log_config=None,
         log_level="warning",
+        use_colors=False,
         proxy_headers=False,
         ws="none",
     )
