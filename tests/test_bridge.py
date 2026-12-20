@@ -369,10 +369,12 @@ class McpServerAsgiTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(list_res.status_code, 200)
                     tools = list_res.json()["result"]["tools"]
-                    self.assertEqual(len(tools), 15)
+                    self.assertEqual(len(tools), 17)
                     tool_names = {t["name"] for t in tools}
                     self.assertIn("vcp_recall_memory", tool_names)
                     self.assertIn("vcp_save_memory", tool_names)
+                    self.assertIn("vcp_list_devices", tool_names)
+                    self.assertIn("vcp_lock_device", tool_names)
                     for tool in tools:
                         schema_text = json.dumps(tool["inputSchema"])
                         self.assertNotIn("anyOf", schema_text, f"{tool['name']} schema contains anyOf")
@@ -931,6 +933,69 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
                         except OSError:
                             pass
                 sys.stdout, sys.stderr = orig_out, orig_err
+
+    async def test_multi_device_lock_routing_and_strict_offline_block(self) -> None:
+        captured: list[tuple[str, dict]] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            if request.url.path == "/v1/human/tool":
+                name = body["name"]
+                args = body["arguments"]
+                captured.append((name, args))
+                if name == "ShadowDistributedRouter" and args.get("command") == "list_devices":
+                    return httpx.Response(200, json={
+                        "status": "success",
+                        "result": json.dumps({
+                            "onlineCount": 2,
+                            "totalCount": 3,
+                            "devices": [
+                                {"serverName": "home-pc", "serverId": "dist-h", "friendlyNames": ["home-pc", "家里主机"], "enabled": True, "online": True, "toolCount": 12, "tools": ["FileOperator", "PowerShellExecutor"]},
+                                {"serverName": "office-pc", "serverId": "dist-o", "friendlyNames": ["office-pc", "办公电脑"], "enabled": True, "online": True, "toolCount": 10, "tools": ["FileOperator"]},
+                                {"serverName": "sleep-pc", "serverId": "dist-s", "friendlyNames": ["sleep-pc", "卧室本"], "enabled": True, "online": False, "toolCount": 0, "tools": []},
+                            ],
+                        }),
+                    })
+                return httpx.Response(200, json={"status": "success", "ok": True})
+            return httpx.Response(404)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            settings = VcpSettings(memory_token="m", human_tool_token="h", strict_device_lock=True, state_dir=state_dir)
+            client = VcpBridgeClient(settings, transport=httpx.MockTransport(handler))
+            try:
+                # 锁定离线电脑应严格报错拦截
+                with self.assertRaises(VcpClientError):
+                    await client.lock_device_for_session("卧室本", lock_key="chat-a")
+
+                # 两个对话分别锁定不同电脑互不串台
+                res_a = await client.lock_device_for_session("家里主机", lock_key="chat-a")
+                res_b = await client.lock_device_for_session("办公电脑", lock_key="chat-b")
+                self.assertTrue(res_a["locked"])
+                self.assertTrue(res_b["locked"])
+
+                captured.clear()
+                await client.call_human_tool("FileOperator", {"command": "ListDirectory"}, lock_key="chat-a")
+                await client.call_human_tool("FileOperator", {"command": "ListDirectory"}, lock_key="chat-b")
+                # 单次显式覆盖
+                await client.call_human_tool("FileOperator", {"command": "ListDirectory"}, lock_key="chat-a", target_device="办公电脑")
+                # 公共记忆与 Server* 工具永不注入 _target_device
+                await client.call_human_tool("DailyNote", {"command": "create"}, lock_key="chat-a")
+                await client.call_human_tool("ServerFileOperator", {"command": "ListDirectory"}, lock_key="chat-b")
+
+                self.assertEqual(captured[0][1].get("_target_device"), "家里主机")
+                self.assertEqual(captured[1][1].get("_target_device"), "办公电脑")
+                self.assertEqual(captured[2][1].get("_target_device"), "办公电脑")
+                self.assertNotIn("_target_device", captured[3][1])
+                self.assertNotIn("_target_device", captured[4][1])
+
+                # 持久化重读验证
+                client2 = VcpBridgeClient(settings, transport=httpx.MockTransport(handler))
+                self.assertEqual(client2.get_session_lock("chat-a")["device"], "家里主机")
+                self.assertEqual(client2.get_session_lock("chat-b")["device"], "办公电脑")
+                await client2.aclose()
+            finally:
+                await client.aclose()
 
 
 if __name__ == "__main__":

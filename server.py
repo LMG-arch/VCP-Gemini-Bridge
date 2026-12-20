@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from functools import wraps
 import hmac
@@ -38,6 +39,7 @@ from vcp_config import (
 
 SHUTDOWN_ROUTE = "/local/shutdown"
 STATUS_ROUTE = "/local/status"
+_MCP_LOCK_KEY: ContextVar[str] = ContextVar("mcp_session_lock_key", default="default")
 HOST_FORMAT = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net", re.ASCII)
 MOUNT_PATH_FORMAT = re.compile(r"(?:/[a-z0-9_-]{1,32})*")
 BODY_LIMIT = 2 * 1024 * 1024
@@ -314,7 +316,17 @@ class SecretEndpoint:
                 message = {**message, "headers": [*message["headers"], (b"cache-control", b"no-store")]}
             await send(message)
 
-        await self.app(clean_scope, receive, no_store)
+        raw_session = ""
+        for h_name, h_val in scope.get("headers") or []:
+            if h_name == b"mcp-session-id":
+                raw_session = h_val.decode("ascii", errors="ignore").strip()
+                break
+        lock_key_val = f"mcp-{raw_session[:24]}" if raw_session else "default"
+        token = _MCP_LOCK_KEY.set(lock_key_val)
+        try:
+            await self.app(clean_scope, receive, no_store)
+        finally:
+            _MCP_LOCK_KEY.reset(token)
 
 
 def build_app(
@@ -327,18 +339,19 @@ def build_app(
     state_dir: Path | None = None,
     shutdown_cb: Any = None,
 ) -> SecretEndpoint:
-    """构建带 15 个 VCP MCP 工具与快捷 Prompts 的 Streamable HTTP 应用。"""
+    """构建带 17 个 VCP MCP 工具与快捷 Prompts 的 Streamable HTTP 应用。"""
     mcp = FastMCP(
         "VCP Gemini Bridge",
         instructions=(
-            "你已连接到用户的本机 VCPToolBox 完整记忆与工具生态（移动端/网页端通用纯 MCP 模式）。\n"
+            "你已连接到用户的本机 VCPToolBox 完整记忆与多电脑分布式工具生态（移动端/网页端通用纯 MCP 模式）。\n"
             "【VCPChat 同级记忆闭环铁律】\n"
             "1. 开局唤醒与角色记忆：首轮对话可直接调用 `vcp_recall_memory(query=用户首问, include_persona=True)` 一次取回默认 VCP 角色定位、长期记忆与 OneRing 跨端流水；若需完整原版人设可调 `vcp_activate_agent`（`agent_name` 留空即自动选用默认活跃角色）。\n"
             "2. 多轮动态主动召回：后续每当用户切换话题、提及历史项目/偏好/人名/旧配置或出现未明上下文时，"
             "务必先主动调用 `vcp_recall_memory(query=本轮关键词, conversation_context=前几轮要点)` 召唤 VCP 原生 RAG（含元思考拓扑/TimeLine/TDB）、RiverMemo 与 OneRing 流水；需要深查时间因果演进时传 `deep=True`（触发 LightMemo 调查）。严禁凭空猜测或脑补历史！\n"
             "3. 一键写回闭环：当对话达成重要结论、确立长期偏好/规则、排障收口或跨端信息值得保留时，"
             "务必在回复前/末尾主动调用 `vcp_save_memory(content=..., tags=[...], user_summary=..., assistant_summary=...)` 一次并发写入 DailyNote 长期日记与 OneRing 跨端流水。\n"
-            "4. V工程协同用 `vcp_projectforge`；其他 VCP 插件先用 `vcp_list_tools` / `vcp_get_tool_detail` 查参数，再用 `vcp_call_tool` 执行。"
+            "4. 多电脑设备锁与协同：当用户要操作某台电脑或切换目标机时，先调 `vcp_list_devices` 查看在线的 VCPChat 电脑；用 `vcp_lock_device(device=别名, action='lock')` 把当前对话锁定到指定电脑（`unlock` 解除，`status` 查看）。记忆/日记/OneRing 永远走主服务器，电脑本地工具（如 FileOperator、PowerShellExecutor、ScreenPilot）自动严格定向至锁定电脑，离线时绝不偷偷切去其他电脑！单次跨机可给 `vcp_call_tool` 传 `target_device`。\n"
+            "5. V工程协同用 `vcp_projectforge`；其他 VCP 插件先用 `vcp_list_tools` / `vcp_get_tool_detail` 查参数，再用 `vcp_call_tool` 执行。"
         ),
         stateless_http=True,
         json_response=True,
@@ -420,8 +433,25 @@ def build_app(
 
     @vcp_tool(read_only=True)
     async def vcp_get_status() -> dict[str, Any]:
-        """探测本机 VCP 服务（主服、HumanTool、AntigravityBridge、ProjectForge）连通状态与插件规模。"""
-        return await client.probe_health()
+        """探测本机 VCP 服务（主服、HumanTool、AntigravityBridge、ProjectForge）连通状态、插件规模及当前锁定电脑。"""
+        health = await client.probe_health()
+        lock = client.get_session_lock(_MCP_LOCK_KEY.get())
+        health["deviceLock"] = lock
+        health["defaultTargetDevice"] = client.settings.default_target_device
+        try:
+            dev_info = await client.list_devices(online_only=True)
+            health["onlineDevices"] = [
+                {
+                    "serverName": d.get("serverName"),
+                    "friendlyNames": d.get("friendlyNames"),
+                    "toolCount": d.get("toolCount", 0),
+                }
+                for d in (dev_info.get("devices") or [])[:12]
+                if isinstance(d, dict) and d.get("online") is True
+            ]
+        except VcpClientError:
+            health["onlineDevices"] = []
+        return health
 
     @vcp_tool(read_only=True)
     async def vcp_list_agents() -> dict[str, Any]:
@@ -498,6 +528,7 @@ def build_app(
         )
         if raw_detail:
             return full
+        current_lock = client.get_session_lock(_MCP_LOCK_KEY.get())
         return {
             "agentName": full.get("agentName"),
             "query": full.get("query"),
@@ -505,6 +536,7 @@ def build_app(
             "metaFormula": full.get("metaFormula"),
             "hitCount": full.get("hitCount"),
             "oneringCount": full.get("oneringCount"),
+            "activeDeviceLock": current_lock.get("device") if current_lock else (client.settings.default_target_device or ""),
             "errors": full.get("errors"),
             "nextStepHint": "后续切换新话题或需追问历史时继续调用 vcp_recall_memory；达成关键结论请调用 vcp_save_memory 沉淀。",
         }
@@ -677,13 +709,43 @@ def build_app(
         """获取指定 VCP 插件的详细命令列表、参数字段说明及调用示例。"""
         return client.get_tool_detail(tool_name)
 
+    @vcp_tool(read_only=True)
+    async def vcp_list_devices(online_only: bool = False) -> dict[str, Any]:
+        """列出全部已登记与实时在线的 VCPChat 分布式电脑设备（含别名、Tailscale IP、备注与各自开放的工具清单）。"""
+        return await client.list_devices(online_only=online_only)
+
+    @vcp_tool(read_only=False)
+    async def vcp_lock_device(
+        device: str = "",
+        action: str = "lock",
+        lock_key: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """锁定/解锁/查看当前对话绑定的 VCPChat 目标电脑。action 支持 lock/unlock/status；锁定后本对话的分布式工具严格定向该电脑，记忆与日记仍走主服务器。"""
+        effective_key = lock_key.strip() or _MCP_LOCK_KEY.get()
+        return await client.lock_device_for_session(
+            device=device,
+            action=action,
+            lock_key=effective_key,
+            force=force,
+        )
+
     @vcp_tool(read_only=False, open_world=True)
     async def vcp_call_tool(
         tool_name: str,
         arguments: dict[str, Any] = Field(default_factory=dict),
+        target_device: str = "",
+        lock_key: str = "",
     ) -> dict[str, Any]:
-        """通过 HumanTool 直接执行任意已启用的 VCP 插件（如 SciCalculator、AnySearch、UrlFetch、FileOperator、PowerShellExecutor 等）。"""
-        result = await client.call_human_tool(tool_name, arguments, timeout_seconds=115.0)
+        """通过 HumanTool 执行任意已启用的 VCP 插件；分布式电脑工具默认遵循当前对话设备锁（可用 target_device 单次覆盖，离线时严格报错防误操作）。"""
+        effective_key = lock_key.strip() or _MCP_LOCK_KEY.get()
+        result = await client.call_human_tool(
+            tool_name,
+            arguments,
+            timeout_seconds=115.0,
+            target_device=target_device,
+            lock_key=effective_key,
+        )
         if isinstance(result, dict):
             serialized = format_result_text(result)
             if len(serialized) < MAX_SAFE_DICT_CHARS:

@@ -6,8 +6,10 @@ const byId = (id) => document.getElementById(id);
 let currentState = null;
 let cachedAgents = [];
 let cachedTools = [];
+let cachedDevices = [];
 let selectedAgentName = "";
 let selectedToolName = "";
+let selectedDeviceName = "";
 let activeTabName = "overview";
 let activeLogSource = "all";
 let lastCallLogs = [];
@@ -474,6 +476,7 @@ for (const btn of document.querySelectorAll(".nav-item")) {
       panel.classList.toggle("is-active", panel.id === `tab-${tab}`);
     }
     if (tab === "agents" && !cachedAgents.length) loadAgents();
+    if (tab === "devices") loadDevices();
     if (tab === "tools" && !cachedTools.length) loadTools();
     if (tab === "logs") refreshLogs(false);
   });
@@ -716,9 +719,210 @@ byId("btn-copy-logs").addEventListener("click", async () => {
 
 // 初始化加载与低频日志同步
 refreshState(true);
+loadDevices();
 refreshLogs();
 setInterval(() => {
   if (!document.hidden && activeTabName === "logs" && byId("log-auto-refresh")?.checked) {
     refreshLogs();
   }
 }, 5000);
+
+// === 设备集群与会话设备锁 ===
+let defaultTargetDevice = "";
+
+async function loadDevices() {
+  const grid = byId("device-grid");
+  if (!grid) return;
+  try {
+    const data = await api("/api/devices");
+    cachedDevices = data.devices || [];
+    defaultTargetDevice = data.defaultTargetDevice || "";
+    const onlineCnt = data.onlineCount;
+    const badge = byId("nav-device-count");
+    if (badge) badge.textContent = onlineCnt === null || onlineCnt === undefined ? String(cachedDevices.length) : `${onlineCnt}`;
+    const srcBadge = byId("device-source-badge");
+    if (srcBadge) {
+      srcBadge.textContent = data.source === "shadow-distributed-router" ? "实时路由器" : "本地别名表（待重载）";
+      srcBadge.dataset.tone = data.source === "shadow-distributed-router" ? "success" : "warn";
+    }
+    const hint = byId("device-default-hint");
+    if (hint) {
+      hint.textContent = defaultTargetDevice
+        ? `全局默认目标电脑：${defaultTargetDevice}（对话未单独加锁时自动定向此电脑）。`
+        : "全局默认目标电脑：未设置（未锁定时按路由规则自动决策）。";
+    }
+    renderDeviceLocks(data.sessionLocks || []);
+    if (!cachedDevices.length) {
+      grid.innerHTML = '<div class="card"><p class="muted-text">暂未发现已登记或在线的 VCPChat 分布式电脑。请确认目标电脑已开启 VCPChat 并配置了唯一 ServerName。</p></div>';
+      return;
+    }
+    grid.innerHTML = cachedDevices
+      .map((d) => {
+        const aliases = (d.friendlyNames || [d.serverName]).join(" / ");
+        const ips = (d.lastKnownIPs || []).slice(0, 3).join(", ") || "无 IP 记录";
+        const tone = d.online === true ? "success" : d.online === false ? "muted" : "warn";
+        const stateText = d.online === true ? "在线" : d.online === false ? "离线" : "未知";
+        const activeCls = d.serverName === selectedDeviceName ? "is-selected" : "";
+        const isDef = defaultTargetDevice && (d.serverName === defaultTargetDevice || (d.friendlyNames || []).includes(defaultTargetDevice));
+        const defTag = isDef ? '<span class="pill" data-tone="info">默认</span>' : "";
+        const disTag = d.enabled === false ? '<span class="pill" data-tone="danger">已停用</span>' : "";
+        return `<article class="card device-card ${activeCls}" data-server-name="${escapeHtml(d.serverName)}">
+          <div class="card-head">
+            <h3>${escapeHtml(d.serverName)}</h3>
+            <div class="btn-row">${defTag}${disTag}<span class="pill" data-tone="${tone}">${stateText}</span></div>
+          </div>
+          <div class="muted-text">别名：${escapeHtml(aliases)}</div>
+          <div class="muted-text mono">${escapeHtml(ips)}</div>
+          <div class="muted-text">工具：${Number(d.toolCount || 0)} 个${d.note ? " · " + escapeHtml(d.note) : ""}</div>
+        </article>`;
+      })
+      .join("");
+    if (selectedDeviceName) {
+      const stillThere = cachedDevices.find((x) => x.serverName === selectedDeviceName);
+      if (stillThere) openDeviceEditor(stillThere);
+    }
+  } catch (err) {
+    toast(`加载设备列表失败：${err.message}`, "error");
+  }
+}
+
+function renderDeviceLocks(locks) {
+  const box = byId("device-locks-list");
+  if (!box) return;
+  if (!locks.length) {
+    box.innerHTML = '<div class="muted-text">当前无活跃会话设备锁。</div>';
+    return;
+  }
+  box.innerHTML = locks
+    .map(
+      (lk) => `<div class="lock-row">
+        <div>
+          <span class="mono">${escapeHtml(lk.lockKey)}</span>
+          <span class="muted-text"> → </span>
+          <strong>${escapeHtml(lk.device)}</strong>
+          <span class="muted-text">（${escapeHtml(lk.lockedAt || "")}）</span>
+        </div>
+        <button class="btn btn-secondary btn-sm btn-unlock-one" type="button" data-lock-key="${escapeHtml(lk.lockKey)}">解锁</button>
+      </div>`
+    )
+    .join("");
+}
+
+function openDeviceEditor(dev) {
+  selectedDeviceName = dev.serverName;
+  for (const el of document.querySelectorAll(".device-card")) {
+    el.classList.toggle("is-selected", el.dataset.serverName === selectedDeviceName);
+  }
+  byId("dev-editor-title").textContent = dev.serverName;
+  const st = byId("dev-editor-status");
+  st.textContent = dev.online === true ? "在线" : dev.online === false ? "离线" : "未知";
+  st.dataset.tone = dev.online === true ? "success" : dev.online === false ? "muted" : "warn";
+  byId("dev-editor-empty").hidden = true;
+  byId("device-edit-form").hidden = false;
+  byId("btn-set-default-device").hidden = false;
+  byId("dev-edit-server-name").value = dev.serverName;
+  byId("dev-edit-aliases").value = (dev.friendlyNames || [dev.serverName]).join(", ");
+  byId("dev-edit-note").value = dev.note || "";
+  byId("dev-edit-denied").value = (dev.deniedTools || []).join(", ");
+  byId("dev-edit-allowed").value = (dev.allowedTools || []).join(", ");
+  byId("dev-edit-enabled").checked = dev.enabled !== false;
+  const tools = dev.tools || [];
+  byId("dev-edit-tools").textContent = tools.length ? `已注册工具（${tools.length}）：${tools.join(", ")}` : "当前离线或暂无已上报工具列表。";
+}
+
+byId("device-grid")?.addEventListener("click", (event) => {
+  const card = event.target.closest(".device-card");
+  if (!card) return;
+  const dev = cachedDevices.find((d) => d.serverName === card.dataset.serverName);
+  if (dev) openDeviceEditor(dev);
+});
+
+byId("device-locks-list")?.addEventListener("click", async (event) => {
+  const btn = event.target.closest(".btn-unlock-one");
+  if (!btn) return;
+  try {
+    await api("/api/devices/lock", {
+      method: "POST",
+      body: JSON.stringify({ action: "unlock", lockKey: btn.dataset.lockKey || "default" }),
+    });
+    toast(`已解除会话锁 ${btn.dataset.lockKey}`, "success");
+    await loadDevices();
+  } catch (err) {
+    toast(`解锁失败：${err.message}`, "error");
+  }
+});
+
+byId("btn-reload-devices")?.addEventListener("click", () => loadDevices());
+
+byId("btn-cleanup-devices")?.addEventListener("click", async () => {
+  try {
+    const res = await api("/api/devices/cleanup", { method: "POST" });
+    toast(`已清理 ${res.removedCount || 0} 条离线 dist-* 僵尸条目。`, "success");
+    await loadDevices();
+  } catch (err) {
+    toast(`清理失败：${err.message}`, "error");
+  }
+});
+
+byId("btn-clear-all-locks")?.addEventListener("click", async () => {
+  try {
+    await api("/api/devices/lock", {
+      method: "POST",
+      body: JSON.stringify({ action: "unlock", lockKey: "all" }),
+    });
+    toast("已清空全部会话设备锁。", "success");
+    await loadDevices();
+  } catch (err) {
+    toast(`清空失败：${err.message}`, "error");
+  }
+});
+
+byId("btn-set-default-device")?.addEventListener("click", async () => {
+  if (!selectedDeviceName) return;
+  try {
+    await api("/api/config", {
+      method: "POST",
+      body: JSON.stringify({ defaultTargetDevice: selectedDeviceName }),
+    });
+    toast(`已将全局默认目标电脑设为「${selectedDeviceName}」`, "success");
+    await loadDevices();
+  } catch (err) {
+    toast(`设置失败：${err.message}`, "error");
+  }
+});
+
+byId("btn-lock-default-to-device")?.addEventListener("click", async () => {
+  if (!selectedDeviceName) return;
+  try {
+    const res = await api("/api/devices/lock", {
+      method: "POST",
+      body: JSON.stringify({ action: "lock", device: selectedDeviceName, lockKey: "default" }),
+    });
+    toast(res.message || `已锁定默认会话到 ${selectedDeviceName}`, "success");
+    await loadDevices();
+  } catch (err) {
+    toast(`锁定失败：${err.message}`, "error");
+  }
+});
+
+byId("device-edit-form")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const splitList = (val) => String(val || "").split(/[,，\n]/).map((s) => s.trim()).filter(Boolean);
+  try {
+    await api("/api/devices/update", {
+      method: "POST",
+      body: JSON.stringify({
+        serverName: byId("dev-edit-server-name").value,
+        friendlyNames: splitList(byId("dev-edit-aliases").value),
+        note: byId("dev-edit-note").value.trim(),
+        deniedTools: splitList(byId("dev-edit-denied").value),
+        allowedTools: splitList(byId("dev-edit-allowed").value),
+        enabled: byId("dev-edit-enabled").checked,
+      }),
+    });
+    toast("设备配置已保存并热生效。", "success");
+    await loadDevices();
+  } catch (err) {
+    toast(`保存失败：${err.message}`, "error");
+  }
+});

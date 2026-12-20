@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import json
+import os
 import re
+import time
 from typing import Any
 
 import httpx
@@ -229,14 +231,172 @@ def _format_recall_summary(
     return joined
 
 
+SERVER_LOCAL_ONLY_TOOLS = frozenset({
+    "dailynote",
+    "dailynotemanager",
+    "dailynotesearcher",
+    "antigravitybridge",
+    "lightmemo",
+    "memorythinkingtray",
+    "toolcallrecordquery",
+    "shadowdistributedrouter",
+    "deepwikivcp",
+    "scicalculator",
+    "anysearch",
+    "urlfetch",
+    "serverfileoperator",
+    "serverpowershellexecutor",
+    "serversearchcontroller",
+    "servercodesearcher",
+    "serverpluginsourceviewer",
+})
+
+
+def is_device_routable_tool(tool_name: str) -> bool:
+    """判断工具是否应遵循对话级/默认分布式设备锁。"""
+    base = str(tool_name or "").strip().split("#", 1)[0].strip().lower()
+    if not base:
+        return False
+    if base.startswith("server"):
+        return False
+    return base not in SERVER_LOCAL_ONLY_TOOLS
+
+
+def _normalize_lock_key(lock_key: str) -> str:
+    cleaned = re.sub(r"\s+", "-", str(lock_key or "").strip())
+    return (cleaned or "default")[:96]
+
+
 class VcpBridgeClient:
     """面向网页端 Gemini MCP 服务的 VCP 异步客户端。"""
 
-    def __init__(self, settings: VcpSettings, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        settings: VcpSettings,
+        transport: httpx.AsyncBaseTransport | None = None,
+        state_dir: Path | None = None,
+    ) -> None:
         self.settings = settings
         self._transport = transport
         self._http_client: httpx.AsyncClient | None = None
         self._http_loop: asyncio.AbstractEventLoop | None = None
+        self._state_dir = state_dir or settings.state_dir
+        self._device_locks: dict[str, dict[str, Any]] = {}
+        self._load_device_locks()
+
+    def _locks_path(self) -> Path | None:
+        return (self._state_dir / "device-locks.json") if self._state_dir else None
+
+    def _load_device_locks(self) -> None:
+        path = self._locks_path()
+        if not path or not path.is_file():
+            self._device_locks = {}
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            raw = data.get("locks") if isinstance(data, dict) else None
+            if isinstance(raw, dict):
+                self._device_locks = {
+                    _normalize_lock_key(k): v
+                    for k, v in raw.items()
+                    if isinstance(v, dict) and str(v.get("device") or "").strip()
+                }
+        except (OSError, ValueError):
+            self._device_locks = {}
+
+    def _save_device_locks(self) -> None:
+        path = self._locks_path()
+        if not path:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            payload = {"locks": self._device_locks, "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def get_session_lock(self, lock_key: str = "default") -> dict[str, Any] | None:
+        """读取指定会话锁；优先精确匹配，其次回退 'default' 全局锁。"""
+        self._load_device_locks()
+        key = _normalize_lock_key(lock_key)
+        entry = self._device_locks.get(key)
+        if entry:
+            return {"lockKey": key, **entry}
+        if key != "default" and "default" in self._device_locks:
+            return {"lockKey": "default", **self._device_locks["default"]}
+        return None
+
+    def list_session_locks(self) -> list[dict[str, Any]]:
+        """列出当前全部持久化的会话设备锁。"""
+        self._load_device_locks()
+        items = [{"lockKey": k, **v} for k, v in self._device_locks.items()]
+        items.sort(key=lambda x: str(x.get("lockedAt") or ""), reverse=True)
+        return items
+
+    def set_session_device_lock(
+        self,
+        device: str,
+        *,
+        lock_key: str = "default",
+        server_name: str = "",
+        strict: bool | None = None,
+    ) -> dict[str, Any]:
+        """锁定指定会话（或默认会话）到某台 VCPChat 电脑。"""
+        clean_dev = str(device or "").strip()
+        if not clean_dev:
+            raise VcpClientError("请提供要锁定的设备名称或别名。")
+        key = _normalize_lock_key(lock_key)
+        record = {
+            "device": clean_dev,
+            "serverName": str(server_name or clean_dev).strip(),
+            "strict": self.settings.strict_device_lock if strict is None else bool(strict),
+            "lockedAt": time.strftime("%Y-%m-%dT%H:%M:%S+08:00", time.localtime()),
+        }
+        self._device_locks[key] = record
+        self._save_device_locks()
+        return {"lockKey": key, **record}
+
+    def clear_session_device_lock(self, lock_key: str = "default") -> dict[str, Any]:
+        """解除指定会话的设备锁；传入 'all' 可清空全部会话锁。"""
+        self._load_device_locks()
+        raw = str(lock_key or "default").strip().lower()
+        if raw == "all":
+            count = len(self._device_locks)
+            self._device_locks = {}
+            self._save_device_locks()
+            return {"cleared": True, "removedCount": count, "lockKey": "all"}
+        key = _normalize_lock_key(lock_key)
+        existed = self._device_locks.pop(key, None) is not None
+        if existed:
+            self._save_device_locks()
+        return {"cleared": existed, "removedCount": 1 if existed else 0, "lockKey": key}
+
+    def resolve_target_device(
+        self,
+        tool_name: str,
+        *,
+        explicit_device: str = "",
+        lock_key: str = "default",
+        arguments: dict[str, Any] | None = None,
+    ) -> tuple[str, str]:
+        """解析工具调用的目标设备：(device_alias, source)。纯服务端公共/记忆工具始终返回 ('', 'server-local')。"""
+        raw_name = str(tool_name or "").strip()
+        if "#" in raw_name:
+            return "", "tool-suffix"
+        if isinstance(arguments, dict) and str(arguments.get("_target_device") or "").strip():
+            return str(arguments["_target_device"]).strip(), "arg"
+        if not is_device_routable_tool(raw_name):
+            return "", "server-local"
+        if str(explicit_device or "").strip():
+            return str(explicit_device).strip(), "explicit"
+        lock = self.get_session_lock(lock_key)
+        if lock and str(lock.get("device") or "").strip():
+            return str(lock["device"]).strip(), f"lock:{lock['lockKey']}"
+        if str(self.settings.default_target_device or "").strip():
+            return str(self.settings.default_target_device).strip(), "default-config"
+        return "", "auto"
 
     def _get_http_client(self) -> httpx.AsyncClient:
         """获取与当前事件循环绑定的复用 HTTP 连接池。"""
@@ -307,8 +467,10 @@ class VcpBridgeClient:
         *,
         timeout_seconds: float = 115.0,
         retry_on_read_error: bool = False,
+        target_device: str = "",
+        lock_key: str = "",
     ) -> Any:
-        """通过 VCPToolBox HumanTool (`POST /v1/human/tool`) 调用指定插件。"""
+        """通过 VCPToolBox HumanTool (`POST /v1/human/tool`) 调用指定插件，并按需注入 `_target_device`。"""
         clean_name = str(tool_name or "").strip()
         if not clean_name:
             raise VcpClientError("缺少工具名称 toolName。")
@@ -317,8 +479,19 @@ class VcpBridgeClient:
         if not is_endpoint_allowed(self.settings.human_tool_url):
             raise VcpClientError("HumanTool 地址不符合安全回环或 HTTPS 约束。")
 
+        effective_args = dict(arguments) if isinstance(arguments, dict) else {}
+        if lock_key or target_device or self.settings.default_target_device or self._device_locks:
+            chosen_device, _source = self.resolve_target_device(
+                clean_name,
+                explicit_device=target_device,
+                lock_key=lock_key or "default",
+                arguments=effective_args,
+            )
+            if chosen_device and "_target_device" not in effective_args:
+                effective_args["_target_device"] = chosen_device
+
         url = f"{self.settings.human_tool_url}/v1/human/tool"
-        payload = {"name": clean_name, "arguments": arguments if isinstance(arguments, dict) else {}}
+        payload = {"name": clean_name, "arguments": effective_args}
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.settings.human_tool_token}",
@@ -1208,3 +1381,163 @@ class VcpBridgeClient:
             args["search"] = search.strip()
         raw = await self.call_human_tool("ToolCallRecordQuery", args, timeout_seconds=15.0, retry_on_read_error=True)
         return unwrap_tool_payload(raw)
+
+    def _read_aliases_fallback(self, *, online_only: bool = False) -> dict[str, Any]:
+        """当后端 ShadowDistributedRouter 尚未热重载出管理命令时，只读回退解析 device-aliases.json。"""
+        root = self.settings.vcp_toolbox_root
+        if not root:
+            return {"devices": [], "onlineCount": 0, "totalCount": 0, "source": "fallback-missing-root"}
+        aliases_path = root / "Plugin" / "ShadowDistributedRouter" / "device-aliases.json"
+        if not aliases_path.is_file():
+            return {"devices": [], "onlineCount": 0, "totalCount": 0, "source": "fallback-no-file"}
+        try:
+            raw = json.loads(aliases_path.read_text(encoding="utf-8"))
+            rows = raw.get("devices") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        except (OSError, ValueError):
+            rows = []
+        devices = []
+        for item in rows if isinstance(rows, list) else []:
+            if not isinstance(item, dict) or not str(item.get("serverName") or "").strip():
+                continue
+            if online_only:
+                continue
+            devices.append({
+                "serverName": str(item["serverName"]).strip(),
+                "serverId": str(item.get("serverId") or "").strip(),
+                "friendlyNames": item.get("friendlyNames") if isinstance(item.get("friendlyNames"), list) else [str(item["serverName"]).strip()],
+                "note": str(item.get("note") or ""),
+                "enabled": item.get("enabled", True) is not False,
+                "online": None,
+                "lastKnownIPs": item.get("lastKnownIPs") if isinstance(item.get("lastKnownIPs"), list) else [],
+                "allowedTools": item.get("allowedTools") if isinstance(item.get("allowedTools"), list) else [],
+                "deniedTools": item.get("deniedTools") if isinstance(item.get("deniedTools"), list) else [],
+                "autoGenerated": bool(item.get("autoGenerated", False)),
+                "updatedAt": str(item.get("updatedAt") or ""),
+                "toolCount": 0,
+                "tools": [],
+            })
+        return {
+            "devices": devices,
+            "onlineCount": None,
+            "totalCount": len(devices),
+            "source": "device-aliases-fallback",
+            "note": "实时在线状态需重载 VCPToolBox 使 ShadowDistributedRouter v0.3.0 管理命令生效。",
+        }
+
+    async def list_devices(self, *, online_only: bool = False) -> dict[str, Any]:
+        """查询全部已登记与实时在线的 VCPChat 分布式电脑设备。"""
+        try:
+            raw = await self.call_human_tool(
+                "ShadowDistributedRouter",
+                {"command": "list_devices", "onlineOnly": bool(online_only)},
+                timeout_seconds=12.0,
+                retry_on_read_error=True,
+            )
+            payload = unwrap_tool_payload(raw)
+            if isinstance(payload, dict) and payload.get("status") == "error":
+                raise VcpClientError(str(payload.get("error") or "ShadowDistributedRouter 返回错误"))
+            if isinstance(payload, dict) and "devices" in payload:
+                payload["source"] = "shadow-distributed-router"
+                payload["defaultTargetDevice"] = self.settings.default_target_device
+                payload["sessionLocks"] = self.list_session_locks()
+                return payload
+        except VcpClientError:
+            pass
+        fallback = self._read_aliases_fallback(online_only=online_only)
+        fallback["defaultTargetDevice"] = self.settings.default_target_device
+        fallback["sessionLocks"] = self.list_session_locks()
+        return fallback
+
+    async def update_device(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """更新指定设备的友好别名、备注、启停开关或可选工具白黑名单。"""
+        args = {"command": "update_device", **(payload or {})}
+        raw = await self.call_human_tool("ShadowDistributedRouter", args, timeout_seconds=15.0)
+        res = unwrap_tool_payload(raw)
+        if isinstance(res, dict) and res.get("status") == "error":
+            raise VcpClientError(str(res.get("error") or "更新设备失败。"))
+        return res if isinstance(res, dict) else {"result": res}
+
+    async def cleanup_stale_devices(self) -> dict[str, Any]:
+        """清理历史残留的临时 dist-* 自动生成僵尸设备记录。"""
+        raw = await self.call_human_tool(
+            "ShadowDistributedRouter",
+            {"command": "cleanup_stale"},
+            timeout_seconds=15.0,
+        )
+        res = unwrap_tool_payload(raw)
+        if isinstance(res, dict) and res.get("status") == "error":
+            raise VcpClientError(str(res.get("error") or "清理僵尸设备失败。"))
+        return res if isinstance(res, dict) else {"result": res}
+
+    async def lock_device_for_session(
+        self,
+        device: str,
+        *,
+        action: str = "lock",
+        lock_key: str = "default",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """锁定/解锁/查看当前对话绑定的 VCPChat 目标电脑（默认严格校验在线状态防误操作）。"""
+        act = str(action or "lock").strip().lower()
+        key = _normalize_lock_key(lock_key)
+        if act in {"status", "get", "show"}:
+            current = self.get_session_lock(key)
+            return {
+                "lockKey": key,
+                "locked": bool(current),
+                "current": current,
+                "defaultTargetDevice": self.settings.default_target_device,
+                "strictDeviceLock": self.settings.strict_device_lock,
+            }
+        if act in {"unlock", "clear", "reset"}:
+            res = self.clear_session_device_lock(key)
+            return {**res, "locked": False, "defaultTargetDevice": self.settings.default_target_device}
+        if act != "lock":
+            raise VcpClientError("action 仅支持 lock、unlock 或 status。")
+
+        target = str(device or "").strip()
+        if not target:
+            raise VcpClientError("请提供要锁定的设备名或中文别名（可用 vcp_list_devices 查看在线电脑）。")
+
+        matched: dict[str, Any] | None = None
+        online_labels: list[str] = []
+        listing = await self.list_devices(online_only=False)
+        devices = listing.get("devices") if isinstance(listing, dict) else []
+        needle = target.lower()
+        for dev in devices if isinstance(devices, list) else []:
+            if not isinstance(dev, dict):
+                continue
+            names = [str(dev.get("serverName") or "").strip(), *[str(x).strip() for x in (dev.get("friendlyNames") or []) if x]]
+            if dev.get("online") is True:
+                online_labels.append("/".join(dict.fromkeys([n for n in names if n])))
+            if any(n.lower() == needle for n in names) or str(dev.get("serverId") or "").lower() == needle:
+                matched = dev
+
+        if matched and matched.get("enabled") is False:
+            raise VcpClientError(f"设备「{target}」已停用，请先在控制中心启用。")
+
+        if not force and listing.get("source") == "shadow-distributed-router":
+            if matched is None:
+                online_hint = "、".join(online_labels) if online_labels else "无"
+                raise VcpClientError(f"未找到设备「{target}」。当前在线设备：{online_hint}")
+            if matched.get("online") is not True:
+                online_hint = "、".join(online_labels) if online_labels else "无"
+                raise VcpClientError(
+                    f"目标设备「{target}」（{matched.get('serverName')}）当前离线，已按严格模式阻止锁定。当前在线设备：{online_hint}"
+                )
+
+        canonical_name = str((matched or {}).get("serverName") or target)
+        lock_rec = self.set_session_device_lock(
+            target,
+            lock_key=key,
+            server_name=canonical_name,
+            strict=self.settings.strict_device_lock,
+        )
+        return {
+            "locked": True,
+            "lock": lock_rec,
+            "online": (matched or {}).get("online"),
+            "toolCount": (matched or {}).get("toolCount", 0),
+            "onlineDevices": online_labels,
+            "message": f"已将当前对话（{key}）锁定到电脑「{target}」（{canonical_name}）。记忆/日记工具仍走主服务器，电脑本地工具将严格定向至该设备。",
+        }

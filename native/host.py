@@ -27,7 +27,7 @@ PROXY = f"http://127.0.0.1:{PORT}"
 SHUTDOWN_ROUTE = "/local/shutdown"
 STATUS_ROUTE = "/local/status"
 MAX_FRAME = 32768
-ACTIONS = {"status", "start", "stop", "copy_url", "funnel_on", "funnel_off", "ensure_online", "recall_memory", "record_onering"}
+ACTIONS = {"status", "start", "stop", "copy_url", "funnel_on", "funnel_off", "ensure_online", "recall_memory", "record_onering", "list_devices"}
 HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net", re.ASCII)
 MOUNT_PATH_RE = re.compile(r"(?:/[a-z0-9_-]{1,32})*")
 CONFLICT = f"端口 {PORT} 已被本宿主无法验证的其他进程占用。"
@@ -771,12 +771,37 @@ def run_record_onering(request):
         raise HostError(str(exc)) from None
 
 
+def run_list_devices(request):
+    import asyncio
+    sys.path.insert(0, str(PROJECT))
+    from vcp_client import VcpBridgeClient, VcpClientError
+    from vcp_config import ConfigError, load_vcp_settings
+
+    online_only = bool(request.get("online_only", False))
+
+    async def _run():
+        settings = load_vcp_settings()
+        client = VcpBridgeClient(settings)
+        try:
+            return await client.list_devices(online_only=online_only)
+        finally:
+            await client.aclose()
+
+    try:
+        res = asyncio.run(_run())
+        return {"ok": True, **res}
+    except (ConfigError, VcpClientError) as exc:
+        raise HostError(str(exc)) from None
+
+
 def dispatch(request):
     action = request["action"]
     if action == "recall_memory":
         return run_recall_memory(request)
     if action == "record_onering":
         return run_record_onering(request)
+    if action == "list_devices":
+        return run_list_devices(request)
     req_mount = request.get("mount_path", "/vcp")
     exe = tailscale_path()
     with operation_lock(), running_server(stopping=action == "stop") as (server, handle):
@@ -938,6 +963,8 @@ def read_request(stream):
         allowed = {"action", "query", "agent_name", "include_onering", "include_persona", "k", "max_chars", "conversation"}
     elif action == "record_onering":
         allowed = {"action", "agent_name", "user_text", "assistant_text", "frontend_source"}
+    elif action == "list_devices":
+        allowed = {"action", "online_only"}
     if request.keys() - allowed:
         raise HostError("包含未允许的参数字段。")
     if "mount_path" in request:

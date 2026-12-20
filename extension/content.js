@@ -18,9 +18,10 @@
   const safeTools = [
     "vcp_get_status", "vcp_list_agents", "vcp_activate_agent", "vcp_recall_memory", "vcp_memory_search",
     "vcp_diary_search", "vcp_onering_read", "vcp_list_tools", "vcp_get_tool_detail", "vcp_tool_call_records",
+    "vcp_list_devices",
   ];
   const mutatingTools = [
-    "vcp_diary_write", "vcp_onering_sync", "vcp_projectforge", "vcp_call_tool",
+    "vcp_diary_write", "vcp_onering_sync", "vcp_projectforge", "vcp_call_tool", "vcp_lock_device",
   ];
 
   function buildPromptSet(tools) {
@@ -57,6 +58,77 @@
   let capsuleHost = null;
   let capsuleRefs = null;
   let capsuleCollapsed = false;
+  let deviceLocksByChat = {};
+  let availableDevices = [];
+  let lastObservedPath = location.pathname;
+
+  function getCurrentChatLockKey() {
+    const m = /^\/app\/([a-zA-Z0-9_-]{4,64})/.exec(location.pathname || "");
+    return m ? `web-${m[1]}` : "web-new";
+  }
+
+  function getLockedDeviceForCurrentChat() {
+    return String(deviceLocksByChat[getCurrentChatLockKey()] || "").trim();
+  }
+
+  async function loadChatDeviceLocks() {
+    try {
+      const saved = await browser.storage.local.get("vcpDeviceLocksByChat");
+      deviceLocksByChat = (saved && typeof saved.vcpDeviceLocksByChat === "object" && saved.vcpDeviceLocksByChat) || {};
+    } catch {
+      deviceLocksByChat = {};
+    }
+    syncDeviceSelectUi();
+  }
+
+  async function saveLockedDeviceForCurrentChat(devName) {
+    const key = getCurrentChatLockKey();
+    const cleaned = String(devName || "").trim();
+    if (cleaned) {
+      deviceLocksByChat[key] = cleaned;
+    } else {
+      delete deviceLocksByChat[key];
+    }
+    try {
+      await browser.storage.local.set({ vcpDeviceLocksByChat: deviceLocksByChat });
+    } catch {
+      // ignore storage errors
+    }
+    setCapsuleHint(cleaned ? `本对话已锁定：${cleaned}` : "本对话已解除设备锁");
+  }
+
+  function syncDeviceSelectUi() {
+    const sel = capsuleRefs?.deviceSelect;
+    if (!sel) return;
+    const locked = getLockedDeviceForCurrentChat();
+    const opts = ['<option value="">💻 自动</option>'];
+    const seen = new Set([""]);
+    for (const d of availableDevices) {
+      const val = String(d.serverName || "").trim();
+      if (!val || seen.has(val)) continue;
+      seen.add(val);
+      const alias = Array.isArray(d.friendlyNames) && d.friendlyNames[1] ? d.friendlyNames[1] : val;
+      const dot = d.online === true ? "●" : d.online === false ? "○" : "·";
+      opts.push(`<option value="${val.replace(/"/g, "&quot;")}">${dot} ${alias.replace(/</g, "&lt;")}</option>`);
+    }
+    if (locked && !seen.has(locked)) {
+      opts.push(`<option value="${locked.replace(/"/g, "&quot;")}">🔒 ${locked.replace(/</g, "&lt;")}</option>`);
+    }
+    sel.innerHTML = opts.join("");
+    sel.value = locked;
+  }
+
+  async function refreshDeviceOptions() {
+    try {
+      const reply = await browser.runtime.sendMessage({ type: "vcp:list_devices", onlineOnly: false });
+      if (reply?.ok && Array.isArray(reply.devices)) {
+        availableDevices = reply.devices;
+        syncDeviceSelectUi();
+      }
+    } catch {
+      // ignore
+    }
+  }
   let statusRefreshTimer = null;
   let syncPollTimer = null;
   let lastSyncedKey = "";
@@ -328,6 +400,7 @@
   function stripInjectedMemoryBlock(rawText) {
     let txt = String(rawText || "");
     txt = txt.replace(/\n*\[以下是本机 VCP 主动召唤的记忆与跨端流水参考\][\s\S]*?\[\/VCP记忆参考\]\s*/g, "");
+    txt = txt.replace(/\n*\[VCP 设备锁：[^\]]*\]\s*/g, "");
     if (enhanceConnector) {
       const escaped = enhanceConnector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       txt = txt.replace(new RegExp(`^@${escaped}\\s*`, "i"), "");
@@ -630,6 +703,18 @@
           cursor: pointer;
         }
         .act:hover { background: rgba(124, 93, 250, 0.42); }
+        .dev-sel {
+          border: 1px solid rgba(56, 189, 248, 0.45);
+          background: rgba(15, 23, 42, 0.72);
+          color: #e0f2fe;
+          border-radius: 999px;
+          padding: 2px 7px;
+          font-size: 11px;
+          font-weight: 600;
+          max-width: 116px;
+          cursor: pointer;
+          outline: none;
+        }
         .wake {
           border-color: rgba(245, 158, 11, 0.55);
           background: rgba(245, 158, 11, 0.22);
@@ -639,7 +724,7 @@
           border: 0; background: transparent; color: #94a3b8; cursor: pointer;
           font-size: 12px; padding: 2px 4px; line-height: 1;
         }
-        .bar.is-collapsed .act, .bar.is-collapsed .wake, .bar.is-collapsed .lbl { display: none; }
+        .bar.is-collapsed .act, .bar.is-collapsed .dev-sel, .bar.is-collapsed .wake, .bar.is-collapsed .lbl { display: none; }
       </style>
       <div class="wrap">
         <div class="hint" id="vcp-hint" hidden></div>
@@ -648,6 +733,9 @@
             <span class="dot" id="vcp-dot"></span>
             <span class="lbl">VCP</span>
           </button>
+          <select class="dev-sel" id="vcp-device-sel" title="锁定当前对话使用的 VCPChat 电脑">
+            <option value="">💻 自动</option>
+          </select>
           <button type="button" class="act" id="vcp-mount-btn" title="向输入框插入 @连接器 (Alt+V)">@挂载</button>
           <button type="button" class="act" id="vcp-recall-btn" title="主动召唤 VCP 长期日记与 OneRing 记忆 (Alt+M)">🧠 记忆</button>
           <button type="button" class="act wake" id="vcp-wake-btn" hidden title="一键启动本机服务并开启 Funnel">⚡ 接通</button>
@@ -660,6 +748,7 @@
     const bar = shadow.getElementById("vcp-bar");
     const foldBtn = shadow.getElementById("vcp-fold-btn");
     const statusBtn = shadow.getElementById("vcp-status-btn");
+    const deviceSelect = shadow.getElementById("vcp-device-sel");
     const mountBtn = shadow.getElementById("vcp-mount-btn");
     const recallBtn = shadow.getElementById("vcp-recall-btn");
     const wakeBtn = shadow.getElementById("vcp-wake-btn");
@@ -668,13 +757,18 @@
       dot: shadow.getElementById("vcp-dot"),
       hint: shadow.getElementById("vcp-hint"),
       statusBtn,
+      deviceSelect,
       mountBtn,
       recallBtn,
       wakeBtn,
       hintTimer: null,
     };
 
-    statusBtn.addEventListener("click", () => void refreshBridgeStatus(true));
+    statusBtn.addEventListener("click", () => {
+      void refreshBridgeStatus(true);
+      void refreshDeviceOptions();
+    });
+    deviceSelect.addEventListener("change", () => void saveLockedDeviceForCurrentChat(deviceSelect.value));
     mountBtn.addEventListener("click", () => void triggerManualMount());
     recallBtn.addEventListener("click", () => void triggerManualRecall());
     wakeBtn.addEventListener("click", () => void ensureBridgeOnlineFromWeb());
@@ -684,6 +778,7 @@
       foldBtn.textContent = capsuleCollapsed ? "▸" : "▾";
     });
     void refreshBridgeStatus(false);
+    void loadChatDeviceLocks().then(() => refreshDeviceOptions());
   }
 
   async function handleAutoEnhanceBeforeSubmit(editor) {
@@ -713,6 +808,11 @@
       if (recallReply?.ok && recallReply.summaryText && !getEditorText(editor).includes("[VCP 主动记忆召回")) {
         insertTextAtEnd(editor, `\n\n[以下是本机 VCP 主动召唤的记忆与跨端流水参考]\n${recallReply.summaryText}\n[/VCP记忆参考]\n`);
       }
+      const lockedDev = getLockedDeviceForCurrentChat();
+      if (lockedDev && !getEditorText(editor).includes("[VCP 设备锁")) {
+        const lockKey = getCurrentChatLockKey();
+        insertTextAtEnd(editor, `\n[VCP 设备锁：当前对话锁定至「${lockedDev}」（lock_key=${lockKey}），调用电脑本地工具时请透传 target_device="${lockedDev}" 与 lock_key="${lockKey}"；记忆/日记工具仍走主服务器]\n`);
+      }
       await new Promise((r) => setTimeout(r, 80));
       bypassNextSubmit = true;
       watchTurnCompletionAndSyncOneRing(cleanUserText, baselineModels);
@@ -740,8 +840,16 @@
     const needsMention = fresh && autoMention && enhanceConnector && !text.includes("@");
     const needsRecall = !text.includes("[VCP 主动记忆召回")
       && (memoryMode === "every_turn" || (memoryMode === "first_turn" && fresh));
-    return Boolean(needsMention || needsRecall);
+    const needsDeviceLock = Boolean(getLockedDeviceForCurrentChat()) && !text.includes("[VCP 设备锁");
+    return Boolean(needsMention || needsRecall || needsDeviceLock);
   }
+
+  setInterval(() => {
+    if (location.pathname !== lastObservedPath) {
+      lastObservedPath = location.pathname;
+      syncDeviceSelectUi();
+    }
+  }, 1200);
 
   document.addEventListener("keydown", (event) => {
     if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === "v") {

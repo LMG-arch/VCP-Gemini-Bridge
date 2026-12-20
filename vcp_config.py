@@ -169,6 +169,8 @@ def load_local_bridge_config(state_dir: Path | None = None) -> dict[str, Any]:
         "secretsFile": str(cfg.get("secretsFile", "") or "").strip(),
         "defaultUserName": str(cfg.get("defaultUserName", "") or "").strip(),
         "defaultAgent": str(cfg.get("defaultAgent", "") or "").strip(),
+        "defaultTargetDevice": str(cfg.get("defaultTargetDevice", "") or "").strip(),
+        "strictDeviceLock": bool(cfg.get("strictDeviceLock", True)),
         "autoStartService": bool(cfg.get("autoStartService", True)),
         "autoKeepAlive": bool(cfg.get("autoKeepAlive", True)),
         "windowsStartup": bool(cfg.get("windowsStartup", False)),
@@ -228,7 +230,14 @@ def save_local_bridge_config(patch: dict[str, Any], state_dir: Path | None = Non
         else:
             next_cfg.pop("defaultAgent", None)
 
-    for bool_key in ("autoStartService", "autoKeepAlive", "windowsStartup"):
+    if "defaultTargetDevice" in patch:
+        raw_dev = str(patch["defaultTargetDevice"] or "").strip()
+        if raw_dev:
+            next_cfg["defaultTargetDevice"] = raw_dev[:80]
+        else:
+            next_cfg.pop("defaultTargetDevice", None)
+
+    for bool_key in ("strictDeviceLock", "autoStartService", "autoKeepAlive", "windowsStartup"):
         if bool_key in patch and patch[bool_key] is not None:
             next_cfg[bool_key] = bool(patch[bool_key])
 
@@ -266,6 +275,9 @@ class VcpSettings:
     studio_root: Path | None = None
     default_user_name: str = "User"
     default_agent: str = ""
+    default_target_device: str = ""
+    strict_device_lock: bool = True
+    state_dir: Path | None = None
     config_sources: tuple[str, ...] = field(default_factory=tuple)
 
     def public_summary(self) -> dict[str, Any]:
@@ -280,6 +292,8 @@ class VcpSettings:
             "studio_root": str(self.studio_root) if self.studio_root else "",
             "default_user_name": self.default_user_name,
             "default_agent": self.default_agent,
+            "default_target_device": self.default_target_device,
+            "strict_device_lock": self.strict_device_lock,
             "config_sources": list(self.config_sources),
         }
 
@@ -352,6 +366,17 @@ def load_vcp_settings(
         os.environ.get("VCP_DEFAULT_AGENT", "").strip()
         or str(local_cfg.get("defaultAgent", "") or "").strip()
     )
+    default_target_device = (
+        os.environ.get("VCP_DEFAULT_TARGET_DEVICE", "").strip()
+        or str(local_cfg.get("defaultTargetDevice", "") or "").strip()
+    )
+    strict_env = os.environ.get("VCP_STRICT_DEVICE_LOCK", "").strip().lower()
+    if strict_env in {"0", "false", "no", "off"}:
+        strict_device_lock = False
+    elif strict_env in {"1", "true", "yes", "on"}:
+        strict_device_lock = True
+    else:
+        strict_device_lock = bool(local_cfg.get("strictDeviceLock", True))
 
     return VcpSettings(
         vcp_url=vcp_url,
@@ -363,6 +388,9 @@ def load_vcp_settings(
         studio_root=resolved_studio_root if resolved_studio_root.is_dir() else None,
         default_user_name=default_user,
         default_agent=default_agent,
+        default_target_device=default_target_device,
+        strict_device_lock=strict_device_lock,
+        state_dir=resolved_state,
         config_sources=tuple(sources),
     )
 

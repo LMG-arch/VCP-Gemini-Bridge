@@ -30,6 +30,10 @@
         <button class="nav-item" data-tab="agents" type="button">
           <span class="nav-dot"></span><span>VCP 角色中心</span>
         </button>
+        <button class="nav-item" data-tab="devices" type="button">
+          <span class="nav-dot"></span><span>设备集群</span>
+          <span class="nav-badge" id="nav-device-count">0</span>
+        </button>
         <button class="nav-item" data-tab="tools" type="button">
           <span class="nav-dot"></span><span>工具目录与调试</span>
         </button>
@@ -273,7 +277,72 @@
         </div>
       </section>
 
-      <!-- 4. 工具目录与调试 -->
+      <!-- 4. 设备集群与对话锁 -->
+      <section class="panel" id="tab-devices">
+        <header class="panel-header">
+          <div>
+            <h2>设备集群与对话设备锁</h2>
+            <p class="panel-sub">统一管理开启了 VCPChat（VCPDistributedServer）的多台电脑，支持中文别名、备注、默认目标机与会话锁定。</p>
+          </div>
+          <div class="header-actions">
+            <button id="btn-cleanup-devices" class="btn btn-secondary" type="button">清理 dist-* 僵尸条目</button>
+            <button id="btn-reload-devices" class="btn btn-primary" type="button">刷新设备列表</button>
+          </div>
+        </header>
+
+        <article class="card">
+          <div class="card-head">
+            <h3>活跃对话设备锁 & 默认路由</h3>
+            <div class="btn-row">
+              <span class="pill" id="device-source-badge" data-tone="info">—</span>
+              <button id="btn-clear-all-locks" class="btn btn-danger-outline btn-sm" type="button">清空全部会话锁</button>
+            </div>
+          </div>
+          <p class="muted-text" id="device-default-hint">全局默认目标电脑：未设置（未锁定时按路由规则自动决策）。</p>
+          <div id="device-locks-list" class="device-locks-list"></div>
+        </article>
+
+        <div class="split-layout">
+          <div class="device-grid" id="device-grid"></div>
+          <article class="card detail-card" id="device-editor-card">
+            <div class="card-head">
+              <h3 id="dev-editor-title">点击左侧电脑编辑</h3>
+              <div class="btn-row">
+                <span class="pill" id="dev-editor-status" data-tone="muted">—</span>
+                <button id="btn-set-default-device" class="btn btn-accent-outline btn-sm" type="button" hidden>设为默认电脑</button>
+              </div>
+            </div>
+            <form id="device-edit-form" class="device-edit-form" hidden>
+              <input type="hidden" id="dev-edit-server-name">
+              <div class="field">
+                <label for="dev-edit-aliases">友好别名（逗号分隔）</label>
+                <input id="dev-edit-aliases" class="input" type="text" placeholder="如：办公电脑, 主力机">
+              </div>
+              <div class="field">
+                <label for="dev-edit-note">备注说明</label>
+                <input id="dev-edit-note" class="input" type="text" placeholder="如：办公室 Windows 工作站">
+              </div>
+              <div class="field">
+                <label for="dev-edit-denied">禁用工具黑名单（可选，逗号分隔）</label>
+                <input id="dev-edit-denied" class="input mono" type="text" placeholder="如：PowerShellExecutor">
+              </div>
+              <div class="field">
+                <label for="dev-edit-allowed">允许工具白名单（可选，留空不限制）</label>
+                <input id="dev-edit-allowed" class="input mono" type="text" placeholder="如：FileOperator, CodeSearcher">
+              </div>
+              <label class="check-row"><input id="dev-edit-enabled" type="checkbox"> 启用该设备路由</label>
+              <div class="btn-row">
+                <button class="btn btn-primary" type="submit">保存设备配置</button>
+                <button id="btn-lock-default-to-device" class="btn btn-secondary" type="button">锁定默认会话至此机</button>
+              </div>
+              <div class="muted-text mono" id="dev-edit-tools"></div>
+            </form>
+            <p class="muted-text" id="dev-editor-empty">选择左侧任意 VCPChat 电脑卡片，可编辑别名、备注、可选工具白黑名单，或将其设为默认目标电脑。</p>
+          </article>
+        </div>
+      </section>
+
+      <!-- 5. 工具目录与调试 -->
       <section class="panel" id="tab-tools">
         <header class="panel-header">
           <div>

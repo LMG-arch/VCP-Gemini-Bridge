@@ -100,5 +100,20 @@ browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "vcp:list_devices") {
+    callNative("list_devices", {
+      online_only: message.onlineOnly === true,
+    })
+      .then(sendResponse)
+      .catch((err) => {
+        sendResponse({
+          ok: false,
+          devices: [],
+          message: err?.message || "获取设备列表失败",
+        });
+      });
+    return true;
+  }
+
   return false;
 });

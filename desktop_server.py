@@ -1003,6 +1003,28 @@ class DesktopBridgeManager:
         self.log("info", f"桌面端测试调用 VCP 工具 {tool_name} 完成（{elapsed_ms}ms）。")
         return {"ok": True, "toolName": tool_name, "elapsedMs": elapsed_ms, "result": result}
 
+    async def list_devices(self, *, online_only: bool = False) -> dict[str, Any]:
+        client = self._build_vcp_client()
+        data = await client.list_devices(online_only=online_only)
+        return {"ok": True, **data}
+
+    async def update_device(self, payload: dict[str, Any]) -> dict[str, Any]:
+        client = self._build_vcp_client()
+        res = await client.update_device(payload)
+        self.log("info", f"已更新分布式设备配置：{payload.get('serverName', '')}")
+        return {"ok": True, **res}
+
+    async def cleanup_stale_devices(self) -> dict[str, Any]:
+        client = self._build_vcp_client()
+        res = await client.cleanup_stale_devices()
+        self.log("info", f"已清理历史僵尸设备条目：{res.get('removedCount', 0)} 条。")
+        return {"ok": True, **res}
+
+    async def lock_device(self, device: str, *, action: str = "lock", lock_key: str = "default", force: bool = False) -> dict[str, Any]:
+        client = self._build_vcp_client()
+        res = await client.lock_device_for_session(device, action=action, lock_key=lock_key, force=force)
+        return {"ok": True, **res}
+
 
 def build_desktop_app(
     manager: DesktopBridgeManager,
@@ -1168,6 +1190,30 @@ def build_desktop_app(
             return await manager.test_tool(name, args)
         return await api_wrapper(request, handle)
 
+    async def api_devices(request: Request) -> Response:
+        online_only = request.query_params.get("onlineOnly", "").lower() == "true"
+        return await api_wrapper(request, lambda _req: manager.list_devices(online_only=online_only))
+
+    async def api_device_update(request: Request) -> Response:
+        async def handle(req: Request) -> dict[str, Any]:
+            body = await _read_json(req)
+            return await manager.update_device(body)
+        return await api_wrapper(request, handle)
+
+    async def api_device_cleanup(request: Request) -> Response:
+        return await api_wrapper(request, lambda _req: manager.cleanup_stale_devices())
+
+    async def api_device_lock(request: Request) -> Response:
+        async def handle(req: Request) -> dict[str, Any]:
+            body = await _read_json(req)
+            return await manager.lock_device(
+                str(body.get("device", "")).strip(),
+                action=str(body.get("action", "lock")).strip() or "lock",
+                lock_key=str(body.get("lockKey", "default")).strip() or "default",
+                force=bool(body.get("force", False)),
+            )
+        return await api_wrapper(request, handle)
+
     async def api_logs(request: Request) -> Response:
         return await api_wrapper(request, lambda _req: _async_val({"ok": True, "logs": manager.get_logs()}))
 
@@ -1229,6 +1275,10 @@ def build_desktop_app(
         Route("/api/tools", api_tools, methods=["GET"]),
         Route("/api/tools/test", api_tool_test, methods=["POST"]),
         Route("/api/tools/{tool_name:str}", api_tool_detail, methods=["GET"]),
+        Route("/api/devices", api_devices, methods=["GET"]),
+        Route("/api/devices/update", api_device_update, methods=["POST"]),
+        Route("/api/devices/cleanup", api_device_cleanup, methods=["POST"]),
+        Route("/api/devices/lock", api_device_lock, methods=["POST"]),
         Route("/api/logs", api_logs, methods=["GET"]),
         Route("/api/call-logs", api_call_logs, methods=["GET"]),
         Route("/api/tcr/{record_id:str}", api_tcr_detail, methods=["GET"]),
