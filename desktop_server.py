@@ -31,6 +31,7 @@ from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, R
 from starlette.routing import Route
 
 import server as mcp_server
+from godot_bridge import GodotBridge
 from vcp_client import VcpBridgeClient, VcpClientError
 from vcp_config import (
     ConfigError,
@@ -1025,6 +1026,20 @@ class DesktopBridgeManager:
         res = await client.lock_device_for_session(device, action=action, lock_key=lock_key, force=force)
         return {"ok": True, **res}
 
+    async def godot_status(self, *, target_device: str = "", project_path: str = "", transport: str = "") -> dict[str, Any]:
+        godot = GodotBridge(self._build_vcp_client())
+        data = await godot.get_status(target_device=target_device, project_path=project_path, transport=transport)
+        self.log("info", f"探测 Godot 状态完成（设备 {data.get('targetDevice')}，通道 {data.get('transport')}）。")
+        return data
+
+    async def godot_list_projects(self, *, root_dir: str = "", target_device: str = "", transport: str = "") -> dict[str, Any]:
+        godot = GodotBridge(self._build_vcp_client())
+        data = await godot.project_action(
+            "list_projects", root_dir=root_dir, target_device=target_device, transport=transport
+        )
+        self.log("info", f"扫描 Godot 工程完成（发现 {data.get('count', 0)} 个）。")
+        return data
+
 
 def build_desktop_app(
     manager: DesktopBridgeManager,
@@ -1214,6 +1229,22 @@ def build_desktop_app(
             )
         return await api_wrapper(request, handle)
 
+    async def api_godot_status(request: Request) -> Response:
+        dev = request.query_params.get("targetDevice", "").strip()
+        proj = request.query_params.get("projectPath", "").strip()
+        tr = request.query_params.get("transport", "").strip()
+        return await api_wrapper(request, lambda _req: manager.godot_status(target_device=dev, project_path=proj, transport=tr))
+
+    async def api_godot_projects(request: Request) -> Response:
+        async def handle(req: Request) -> dict[str, Any]:
+            body = await _read_json(req)
+            return await manager.godot_list_projects(
+                root_dir=str(body.get("rootDir", "")).strip(),
+                target_device=str(body.get("targetDevice", "")).strip(),
+                transport=str(body.get("transport", "")).strip(),
+            )
+        return await api_wrapper(request, handle)
+
     async def api_logs(request: Request) -> Response:
         return await api_wrapper(request, lambda _req: _async_val({"ok": True, "logs": manager.get_logs()}))
 
@@ -1279,6 +1310,8 @@ def build_desktop_app(
         Route("/api/devices/update", api_device_update, methods=["POST"]),
         Route("/api/devices/cleanup", api_device_cleanup, methods=["POST"]),
         Route("/api/devices/lock", api_device_lock, methods=["POST"]),
+        Route("/api/godot/status", api_godot_status, methods=["GET"]),
+        Route("/api/godot/projects", api_godot_projects, methods=["POST"]),
         Route("/api/logs", api_logs, methods=["GET"]),
         Route("/api/call-logs", api_call_logs, methods=["GET"]),
         Route("/api/tcr/{record_id:str}", api_tcr_detail, methods=["GET"]),

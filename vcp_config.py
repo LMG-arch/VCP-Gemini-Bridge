@@ -17,6 +17,8 @@ from urllib.parse import urlparse
 SECRET_NAME = "endpoint.key"
 KEY_FORMAT = re.compile(r"[0-9a-f]{64}")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]+$")
+SAFE_SSH_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:\-]{0,127}$")
+VALID_GODOT_TRANSPORTS = frozenset({"auto", "vcp", "ssh"})
 DEFAULT_STATE_DIR_NAME = "VCPGeminiBridge"
 _CACHE_LOCK = threading.RLock()
 _AGENTS_CACHE: dict[tuple[str, str, str, str], tuple[float, tuple[int, int, int], dict[str, Any]]] = {}
@@ -48,6 +50,16 @@ DEFAULT_STUDIO_ROOT = Path.home() / ".gemini" / "config" / "plugins" / "vcp-agen
 
 class ConfigError(ValueError):
     """可安全返回给本地或远程调用者的配置异常。"""
+
+
+def _safe_addon_port(raw: Any) -> int:
+    try:
+        port = int(raw)
+        if 1024 <= port <= 65535:
+            return port
+    except (TypeError, ValueError):
+        pass
+    return 6505
 
 
 def is_endpoint_allowed(url: str) -> bool:
@@ -171,6 +183,18 @@ def load_local_bridge_config(state_dir: Path | None = None) -> dict[str, Any]:
         "defaultAgent": str(cfg.get("defaultAgent", "") or "").strip(),
         "defaultTargetDevice": str(cfg.get("defaultTargetDevice", "") or "").strip(),
         "strictDeviceLock": bool(cfg.get("strictDeviceLock", True)),
+        "godotTargetDevice": str(cfg.get("godotTargetDevice", "") or "").strip(),
+        "godotExecutable": str(cfg.get("godotExecutable", "") or "").strip(),
+        "godotProjectsRoot": str(cfg.get("godotProjectsRoot", "") or "").strip(),
+        "godotDefaultProject": str(cfg.get("godotDefaultProject", "") or "").strip(),
+        "godotTransport": (
+            str(cfg.get("godotTransport", "auto") or "auto").strip().lower()
+            if str(cfg.get("godotTransport", "auto") or "auto").strip().lower() in VALID_GODOT_TRANSPORTS
+            else "auto"
+        ),
+        "godotSshHost": str(cfg.get("godotSshHost", "") or "").strip(),
+        "godotAddonPort": _safe_addon_port(cfg.get("godotAddonPort", 6505)),
+        "hasLocalGodotAddonToken": bool(str(cfg.get("godotAddonToken", "") or "").strip()),
         "autoStartService": bool(cfg.get("autoStartService", True)),
         "autoKeepAlive": bool(cfg.get("autoKeepAlive", True)),
         "windowsStartup": bool(cfg.get("windowsStartup", False)),
@@ -215,13 +239,58 @@ def save_local_bridge_config(patch: dict[str, Any], state_dir: Path | None = Non
             else:
                 next_cfg.pop(url_key, None)
 
-    for text_key in ("vcpToolBoxRoot", "vcpChatRoot", "studioRoot", "secretsFile", "defaultUserName"):
+    for text_key in (
+        "vcpToolBoxRoot",
+        "vcpChatRoot",
+        "studioRoot",
+        "secretsFile",
+        "defaultUserName",
+        "godotExecutable",
+        "godotProjectsRoot",
+        "godotDefaultProject",
+    ):
         if text_key in patch:
             val = str(patch[text_key] or "").strip()
             if val:
                 next_cfg[text_key] = val
             else:
                 next_cfg.pop(text_key, None)
+
+    if "godotTargetDevice" in patch:
+        raw_gdev = str(patch["godotTargetDevice"] or "").strip()
+        if raw_gdev:
+            next_cfg["godotTargetDevice"] = raw_gdev[:80]
+        else:
+            next_cfg.pop("godotTargetDevice", None)
+
+    if "godotTransport" in patch:
+        raw_tr = str(patch["godotTransport"] or "auto").strip().lower()
+        if raw_tr not in VALID_GODOT_TRANSPORTS:
+            raise ConfigError("godotTransport 仅支持 auto、vcp 或 ssh。")
+        next_cfg["godotTransport"] = raw_tr
+
+    if "godotSshHost" in patch:
+        raw_ssh = str(patch["godotSshHost"] or "").strip()
+        if raw_ssh:
+            if not SAFE_SSH_HOST.fullmatch(raw_ssh):
+                raise ConfigError("godotSshHost 格式无效（仅允许主机名、IP 或 user@host，禁止特殊符号）。")
+            next_cfg["godotSshHost"] = raw_ssh
+        else:
+            next_cfg.pop("godotSshHost", None)
+
+    if "godotAddonPort" in patch and patch["godotAddonPort"] is not None and str(patch["godotAddonPort"]).strip() != "":
+        try:
+            addon_port = int(patch["godotAddonPort"])
+        except (TypeError, ValueError) as exc:
+            raise ConfigError("Godot 实时插件端口必须为整数。") from exc
+        if not 1024 <= addon_port <= 65535:
+            raise ConfigError("Godot 实时插件端口必须在 1024 到 65535 之间。")
+        next_cfg["godotAddonPort"] = addon_port
+
+    if patch.get("clearGodotAddonToken") is True:
+        next_cfg.pop("godotAddonToken", None)
+    elif isinstance(patch.get("godotAddonToken"), str) and patch["godotAddonToken"].strip():
+        next_cfg["godotAddonToken"] = patch["godotAddonToken"].strip()
 
     if "defaultAgent" in patch:
         raw_agent = str(patch["defaultAgent"] or "").strip()
@@ -277,6 +346,14 @@ class VcpSettings:
     default_agent: str = ""
     default_target_device: str = ""
     strict_device_lock: bool = True
+    godot_target_device: str = ""
+    godot_executable: str = ""
+    godot_projects_root: str = ""
+    godot_default_project: str = ""
+    godot_transport: str = "auto"
+    godot_ssh_host: str = ""
+    godot_addon_port: int = 6505
+    godot_addon_token: str = ""
     state_dir: Path | None = None
     config_sources: tuple[str, ...] = field(default_factory=tuple)
 
@@ -294,6 +371,14 @@ class VcpSettings:
             "default_agent": self.default_agent,
             "default_target_device": self.default_target_device,
             "strict_device_lock": self.strict_device_lock,
+            "godot_target_device": self.godot_target_device,
+            "godot_executable": self.godot_executable,
+            "godot_projects_root": self.godot_projects_root,
+            "godot_default_project": self.godot_default_project,
+            "godot_transport": self.godot_transport,
+            "godot_ssh_host": self.godot_ssh_host,
+            "godot_addon_port": self.godot_addon_port,
+            "has_godot_addon_token": bool(self.godot_addon_token),
             "config_sources": list(self.config_sources),
         }
 
@@ -378,6 +463,40 @@ def load_vcp_settings(
     else:
         strict_device_lock = bool(local_cfg.get("strictDeviceLock", True))
 
+    godot_target_device = (
+        os.environ.get("VCP_GODOT_TARGET_DEVICE", "").strip()
+        or str(local_cfg.get("godotTargetDevice", "") or "").strip()
+    )
+    godot_executable = (
+        os.environ.get("VCP_GODOT_EXECUTABLE", "").strip()
+        or str(local_cfg.get("godotExecutable", "") or "").strip()
+    )
+    godot_projects_root = (
+        os.environ.get("VCP_GODOT_PROJECTS_ROOT", "").strip()
+        or str(local_cfg.get("godotProjectsRoot", "") or "").strip()
+    )
+    godot_default_project = (
+        os.environ.get("VCP_GODOT_DEFAULT_PROJECT", "").strip()
+        or str(local_cfg.get("godotDefaultProject", "") or "").strip()
+    )
+    raw_g_transport = (
+        os.environ.get("VCP_GODOT_TRANSPORT", "").strip().lower()
+        or str(local_cfg.get("godotTransport", "auto") or "auto").strip().lower()
+    )
+    godot_transport = raw_g_transport if raw_g_transport in VALID_GODOT_TRANSPORTS else "auto"
+    raw_g_ssh = (
+        os.environ.get("VCP_GODOT_SSH_HOST", "").strip()
+        or str(local_cfg.get("godotSshHost", "") or "").strip()
+    )
+    godot_ssh_host = raw_g_ssh if (raw_g_ssh and SAFE_SSH_HOST.fullmatch(raw_g_ssh)) else ""
+    godot_addon_port = _safe_addon_port(
+        os.environ.get("VCP_GODOT_ADDON_PORT", "").strip() or local_cfg.get("godotAddonPort", 6505)
+    )
+    godot_addon_token = (
+        os.environ.get("VCP_GODOT_ADDON_TOKEN", "").strip()
+        or str(local_cfg.get("godotAddonToken", "") or "").strip()
+    )
+
     return VcpSettings(
         vcp_url=vcp_url,
         human_tool_url=human_tool_url,
@@ -390,6 +509,14 @@ def load_vcp_settings(
         default_agent=default_agent,
         default_target_device=default_target_device,
         strict_device_lock=strict_device_lock,
+        godot_target_device=godot_target_device,
+        godot_executable=godot_executable,
+        godot_projects_root=godot_projects_root,
+        godot_default_project=godot_default_project,
+        godot_transport=godot_transport,
+        godot_ssh_host=godot_ssh_host,
+        godot_addon_port=godot_addon_port,
+        godot_addon_token=godot_addon_token,
         state_dir=resolved_state,
         config_sources=tuple(sources),
     )

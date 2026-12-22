@@ -369,15 +369,21 @@ class McpServerAsgiTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(list_res.status_code, 200)
                     tools = list_res.json()["result"]["tools"]
-                    self.assertEqual(len(tools), 17)
+                    self.assertEqual(len(tools), 22)
                     tool_names = {t["name"] for t in tools}
                     self.assertIn("vcp_recall_memory", tool_names)
                     self.assertIn("vcp_save_memory", tool_names)
                     self.assertIn("vcp_list_devices", tool_names)
                     self.assertIn("vcp_lock_device", tool_names)
+                    self.assertIn("vcp_godot_status", tool_names)
+                    self.assertIn("vcp_godot_project", tool_names)
+                    self.assertIn("vcp_godot_scene", tool_names)
+                    self.assertIn("vcp_godot_runtime", tool_names)
+                    self.assertIn("vcp_godot_exec", tool_names)
                     for tool in tools:
                         schema_text = json.dumps(tool["inputSchema"])
                         self.assertNotIn("anyOf", schema_text, f"{tool['name']} schema contains anyOf")
+                        self.assertNotIn("oneOf", schema_text, f"{tool['name']} schema contains oneOf")
                         self.assertNotIn("oneOf", schema_text, f"{tool['name']} schema contains oneOf")
 
                     # 4. tools/call 端到端测试（包含敏感字段脱敏审计验证）
@@ -996,6 +1002,145 @@ class DesktopConsoleTests(unittest.IsolatedAsyncioTestCase):
                 await client2.aclose()
             finally:
                 await client.aclose()
+
+
+class GodotBridgeTests(unittest.IsolatedAsyncioTestCase):
+    def test_godot_config_validation_and_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            saved = save_local_bridge_config({
+                "godotTargetDevice": "home-pc",
+                "godotExecutable": r"D:\app\Godot\godot_console.exe",
+                "godotProjectsRoot": r"D:\game",
+                "godotDefaultProject": r"D:\game\DemoProject",
+                "godotTransport": "auto",
+                "godotSshHost": "lmg-2",
+                "godotAddonPort": 6506,
+                "godotAddonToken": "godot-secret-tok",
+            }, state_dir=state_dir)
+            self.assertEqual(saved["godotTargetDevice"], "home-pc")
+            self.assertEqual(saved["godotAddonPort"], 6506)
+            self.assertTrue(saved["hasLocalGodotAddonToken"])
+            self.assertNotIn("godot-secret-tok", json.dumps(saved, ensure_ascii=False))
+
+            with self.assertRaises(ConfigError):
+                save_local_bridge_config({"godotSshHost": "bad host; whoami"}, state_dir=state_dir)
+            with self.assertRaises(ConfigError):
+                save_local_bridge_config({"godotAddonPort": 80}, state_dir=state_dir)
+            with self.assertRaises(ConfigError):
+                save_local_bridge_config({"godotTransport": "telnet"}, state_dir=state_dir)
+
+            cleared = save_local_bridge_config({"clearGodotAddonToken": True}, state_dir=state_dir)
+            self.assertFalse(cleared["hasLocalGodotAddonToken"])
+
+    def test_godot_path_traversal_and_addon_files(self) -> None:
+        from godot_bridge import OPS_SCRIPT_PATH, PLUGIN_DIR, JSON_END_MARK, JSON_START_MARK, validate_relative_project_path
+
+        self.assertEqual(validate_relative_project_path("res://scenes/main.tscn"), "scenes/main.tscn")
+        self.assertEqual(validate_relative_project_path(r"scripts\player.gd"), "scripts/player.gd")
+        for bad in ("../secret.gd", "scenes/../../etc/passwd", r"C:\Windows\win.ini", "", "a/./b.gd"):
+            with self.assertRaises(VcpClientError):
+                validate_relative_project_path(bad)
+
+        self.assertTrue(OPS_SCRIPT_PATH.is_file())
+        ops_txt = OPS_SCRIPT_PATH.read_text(encoding="utf-8")
+        self.assertIn(JSON_START_MARK, ops_txt)
+        self.assertIn(JSON_END_MARK, ops_txt)
+        self.assertTrue((PLUGIN_DIR / "plugin.cfg").is_file())
+        self.assertTrue((PLUGIN_DIR / "vcp_godot_mcp.gd").is_file())
+        live_txt = (PLUGIN_DIR / "vcp_godot_mcp.gd").read_text(encoding="utf-8")
+        self.assertIn("extends EditorPlugin", live_txt)
+        self.assertIn("127.0.0.1", live_txt)
+
+    async def test_godot_live_priority_headless_fallback_and_ssh_auto_fallback(self) -> None:
+        from godot_bridge import GodotBridge, JSON_END_MARK, JSON_START_MARK
+
+        calls: list[str] = []
+        vcp_fail = {"flag": False}
+        live_online = {"flag": True}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            if request.url.path == "/v1/human/tool":
+                calls.append(f"vcp:{body['arguments'].get('_target_device', '')}")
+                if vcp_fail["flag"]:
+                    return httpx.Response(503, json={"error": "node offline"})
+                if live_online["flag"]:
+                    payload = {"reachable": True, "response": {"ok": True, "mode": "live_editor", "tree": {"name": "Root"}}}
+                else:
+                    # 区分 _try_live_rpc / _ensure_ops_script / _run_headless_op（兼容直传脚本与 -EncodedCommand）
+                    ps = str(body["arguments"].get("powershell") or "")
+                    import base64
+                    if "-EncodedCommand " in ps:
+                        enc = ps.split("-EncodedCommand ", 1)[1].strip()
+                        decoded = base64.b64decode(enc).decode("utf-16-le")
+                    else:
+                        decoded = ps
+                    if "/rpc" in decoded:
+                        payload = {"reachable": False, "error": "connection refused"}
+                    elif "godot_operations.gd" in decoded and "Get-FileHash" in decoded:
+                        payload = {"ok": True, "opsPath": r"C:\Temp\godot_operations.gd", "updated": True}
+                    else:
+                        payload = {"ok": True, "mode": "headless", "tree": {"name": "HeadlessRoot"}}
+                txt = f"{JSON_START_MARK}\n{json.dumps(payload, ensure_ascii=False)}\n{JSON_END_MARK}"
+                return httpx.Response(200, json={"status": "success", "output": txt})
+            return httpx.Response(404)
+
+        ssh_calls: list[str] = []
+
+        async def mock_ssh(host: str, script: str, timeout: float) -> tuple[str, int]:
+            ssh_calls.append(host)
+            payload = {"ok": True, "godotFound": True, "godotVersion": "4.8.stable", "liveAddonOnline": False}
+            return f"{JSON_START_MARK}\n{json.dumps(payload)}\n{JSON_END_MARK}", 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = VcpSettings(
+                human_tool_token="ht-tok",
+                godot_target_device="home-pc",
+                godot_default_project=r"D:\game\Demo",
+                godot_transport="auto",
+                godot_ssh_host="lmg-2",
+                state_dir=Path(tmp) / "state",
+            )
+            client = VcpBridgeClient(settings, transport=httpx.MockTransport(handler))
+            bridge = GodotBridge(client, ssh_runner=mock_ssh)
+            try:
+                # 1. 实时插件在线优先走 live_editor
+                r1 = await bridge.scene_action("tree", scene_path="scenes/main.tscn")
+                self.assertEqual(r1["mode"], "live_editor")
+                self.assertEqual(r1["tree"]["name"], "Root")
+
+                # 2. 实时插件离线自动回退无头 godot_operations.gd
+                live_online["flag"] = False
+                r2 = await bridge.scene_action("tree", scene_path="scenes/main.tscn")
+                self.assertEqual(r2["mode"], "headless")
+                self.assertEqual(r2["tree"]["name"], "HeadlessRoot")
+
+                # 3. VCP 通道异常时 auto 模式自动降级到 SSH
+                vcp_fail["flag"] = True
+                r3 = await bridge.get_status()
+                self.assertTrue(r3["godotFound"])
+                self.assertEqual(r3["transport"], "ssh-fallback:lmg-2")
+                self.assertEqual(ssh_calls, ["lmg-2"])
+            finally:
+                await client.aclose()
+
+    def test_extract_vcp_ps_content_block(self) -> None:
+        from godot_bridge import _extract_marked_json, _extract_vcp_ps_output, JSON_END_MARK, JSON_START_MARK
+
+        raw = {
+            "content": [{
+                "type": "text",
+                "text": (
+                    "终端 t1\n```powershell\n[execution=completed; nativeExit=0; durationMs=15]\n"
+                    f"{JSON_START_MARK}\n{{\"ok\":true,\"godotVersion\":\"4.8.stable\"}}\n{JSON_END_MARK}\n```"
+                ),
+            }]
+        }
+        text, code = _extract_vcp_ps_output(raw)
+        self.assertEqual(code, 0)
+        parsed = _extract_marked_json(text)
+        self.assertEqual(parsed["godotVersion"], "4.8.stable")
 
 
 if __name__ == "__main__":

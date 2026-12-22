@@ -147,7 +147,7 @@
             </div>
           </div>
           <p class="hint">
-            打开 <strong>gemini.google.com</strong> →「已连接的应用 / 连接器」→「添加自定义应用」，粘贴复制好的完整地址即可使用全部 15 个 VCP 工具。为防泄露，界面仅展示脱敏预览。
+            打开 <strong>gemini.google.com</strong> →「已连接的应用 / 连接器」→「添加自定义应用」，粘贴复制好的完整地址即可使用全部 22 个 VCP 工具（含 5 个 Godot 远程控制工具）。为防泄露，界面仅展示脱敏预览。
           </p>
         </article>
       </section>
@@ -219,6 +219,54 @@
                 <input id="cfg-studio-root" type="text" placeholder="留空自动继承" class="input mono">
               </label>
             </div>
+          </div>
+
+          <div class="form-section">
+            <h3>Godot 引擎远程控制（双模：实时编辑器插件 + 无头 CLI）</h3>
+            <div class="form-grid">
+              <label class="field">
+                <span>默认 Godot 目标设备 (godotTargetDevice)</span>
+                <input id="cfg-godot-device" type="text" placeholder="留空跟随会话锁或默认设备（如 home-pc）" class="input mono">
+              </label>
+              <label class="field">
+                <span>传输模式 (godotTransport)</span>
+                <select id="cfg-godot-transport" class="input">
+                  <option value="auto">auto（优先 VCP，失败兜底 SSH）</option>
+                  <option value="vcp">vcp（仅走 VCP 分布式节点）</option>
+                  <option value="ssh">ssh（仅走 OpenSSH 通道）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Godot 可执行文件路径覆写 (godotExecutable)</span>
+                <input id="cfg-godot-exe" type="text" placeholder="留空自动探测（如 D:\app\Godot\godot_console.exe）" class="input mono">
+              </label>
+              <label class="field">
+                <span>SSH 兜底主机别名 (godotSshHost)</span>
+                <input id="cfg-godot-ssh" type="text" placeholder="可选，如 ~/.ssh/config 中配置的主机别名" class="input mono">
+              </label>
+              <label class="field">
+                <span>工程扫描根目录 (godotProjectsRoot)</span>
+                <input id="cfg-godot-root" type="text" placeholder="可选，如 D:\game" class="input mono">
+              </label>
+              <label class="field">
+                <span>默认打开工程 (godotDefaultProject)</span>
+                <input id="cfg-godot-project" type="text" placeholder="可选，如包含 project.godot 的目录" class="input mono">
+              </label>
+              <label class="field">
+                <span>实时插件本地端口 (godotAddonPort)</span>
+                <input id="cfg-godot-port" type="number" min="1024" max="65535" value="6505" class="input mono">
+              </label>
+              <div class="field">
+                <label for="cfg-godot-token">实时插件 Token 覆写 <span class="pill pill-sm" id="pill-local-godot-token" data-tone="muted">未设置</span></label>
+                <input id="cfg-godot-token" type="password" placeholder="可选；留空保持不变" class="input mono" autocomplete="off">
+                <label class="check-row"><input id="cfg-clear-godot-token" type="checkbox"> 清除本地插件 Token</label>
+              </div>
+            </div>
+            <div class="btn-row" style="margin-top: 10px;">
+              <button id="btn-test-godot-status" class="btn btn-secondary btn-sm" type="button">探测 Godot 状态</button>
+              <button id="btn-test-godot-projects" class="btn btn-secondary btn-sm" type="button">扫描 Godot 工程</button>
+            </div>
+            <pre class="code-out mono" id="godot-probe-output" hidden style="margin-top: 10px;"></pre>
           </div>
 
           <div class="form-section">

@@ -133,6 +133,18 @@ function renderState(state) {
   byId("cfg-secrets-file").value = cfg.secretsFile || "";
   byId("cfg-toolbox-root").value = cfg.vcpToolBoxRoot || "";
   byId("cfg-studio-root").value = cfg.studioRoot || "";
+  if (byId("cfg-godot-device")) byId("cfg-godot-device").value = cfg.godotTargetDevice || "";
+  if (byId("cfg-godot-transport")) byId("cfg-godot-transport").value = cfg.godotTransport || "auto";
+  if (byId("cfg-godot-exe")) byId("cfg-godot-exe").value = cfg.godotExecutable || "";
+  if (byId("cfg-godot-ssh")) byId("cfg-godot-ssh").value = cfg.godotSshHost || "";
+  if (byId("cfg-godot-root")) byId("cfg-godot-root").value = cfg.godotProjectsRoot || "";
+  if (byId("cfg-godot-project")) byId("cfg-godot-project").value = cfg.godotDefaultProject || "";
+  if (byId("cfg-godot-port")) byId("cfg-godot-port").value = String(cfg.godotAddonPort || 6505);
+  const gTokPill = byId("pill-local-godot-token");
+  if (gTokPill) {
+    gTokPill.textContent = cfg.hasLocalGodotAddonToken ? "已设置" : "未设置";
+    gTokPill.dataset.tone = cfg.hasLocalGodotAddonToken ? "info" : "muted";
+  }
 
   const memPill = byId("pill-local-mem");
   memPill.textContent = cfg.hasLocalMemoryToken ? "已本地覆写" : "自动继承";
@@ -183,6 +195,15 @@ function readConfigPayload() {
     secretsFile: byId("cfg-secrets-file").value.trim(),
     vcpToolBoxRoot: byId("cfg-toolbox-root").value.trim(),
     studioRoot: byId("cfg-studio-root").value.trim(),
+    godotTargetDevice: byId("cfg-godot-device")?.value.trim() || "",
+    godotTransport: byId("cfg-godot-transport")?.value || "auto",
+    godotExecutable: byId("cfg-godot-exe")?.value.trim() || "",
+    godotSshHost: byId("cfg-godot-ssh")?.value.trim() || "",
+    godotProjectsRoot: byId("cfg-godot-root")?.value.trim() || "",
+    godotDefaultProject: byId("cfg-godot-project")?.value.trim() || "",
+    godotAddonPort: Number(byId("cfg-godot-port")?.value || 6505),
+    godotAddonToken: byId("cfg-godot-token")?.value.trim() || "",
+    clearGodotAddonToken: Boolean(byId("cfg-clear-godot-token")?.checked),
     memoryToken: byId("cfg-mem-token").value.trim(),
     humanToolToken: byId("cfg-ht-token").value.trim(),
     clearMemoryToken: byId("cfg-clear-mem").checked,
@@ -195,6 +216,8 @@ function clearTokenInputs() {
   byId("cfg-ht-token").value = "";
   byId("cfg-clear-mem").checked = false;
   byId("cfg-clear-ht").checked = false;
+  if (byId("cfg-godot-token")) byId("cfg-godot-token").value = "";
+  if (byId("cfg-clear-godot-token")) byId("cfg-clear-godot-token").checked = false;
 }
 
 async function loadAgents() {
@@ -537,6 +560,49 @@ byId("btn-open-config-dir")?.addEventListener("click", async () => {
     toast(`已打开目录：${res.path}`, "success");
   } catch (err) {
     toast(err.message, "error");
+  }
+});
+
+// Godot 远程探测按钮
+byId("btn-test-godot-status")?.addEventListener("click", async () => {
+  const out = byId("godot-probe-output");
+  if (out) {
+    out.hidden = false;
+    out.textContent = "正在探测目标电脑上的 Godot 状态…";
+  }
+  try {
+    const dev = encodeURIComponent(byId("cfg-godot-device")?.value.trim() || "");
+    const proj = encodeURIComponent(byId("cfg-godot-project")?.value.trim() || "");
+    const tr = encodeURIComponent(byId("cfg-godot-transport")?.value || "");
+    const res = await api(`/api/godot/status?targetDevice=${dev}&projectPath=${proj}&transport=${tr}`);
+    if (out) out.textContent = JSON.stringify(res, null, 2);
+    toast(res.godotFound ? `探测成功：Godot ${res.godotVersion || "已就绪"}` : "未在目标电脑探测到 Godot 可执行文件。", res.godotFound ? "success" : "warn");
+  } catch (err) {
+    if (out) out.textContent = `探测失败：${err.message}`;
+    toast(`Godot 探测失败：${err.message}`, "error");
+  }
+});
+
+byId("btn-test-godot-projects")?.addEventListener("click", async () => {
+  const out = byId("godot-probe-output");
+  if (out) {
+    out.hidden = false;
+    out.textContent = "正在扫描目标电脑上的 Godot 工程…";
+  }
+  try {
+    const res = await api("/api/godot/projects", {
+      method: "POST",
+      body: JSON.stringify({
+        rootDir: byId("cfg-godot-root")?.value.trim() || "",
+        targetDevice: byId("cfg-godot-device")?.value.trim() || "",
+        transport: byId("cfg-godot-transport")?.value || "",
+      }),
+    });
+    if (out) out.textContent = JSON.stringify(res, null, 2);
+    toast(`扫描完成，发现 ${res.count || 0} 个 Godot 工程。`, "success");
+  } catch (err) {
+    if (out) out.textContent = `扫描失败：${err.message}`;
+    toast(`扫描失败：${err.message}`, "error");
   }
 });
 

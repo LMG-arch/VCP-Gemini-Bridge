@@ -28,6 +28,7 @@ from pydantic import Field
 from starlette.responses import JSONResponse, PlainTextResponse
 import uvicorn
 
+from godot_bridge import GodotBridge
 from vcp_client import VcpBridgeClient, VcpClientError, format_result_text
 from vcp_config import (
     ConfigError,
@@ -137,6 +138,14 @@ def _summarize_mcp_call(func_name: str, kwargs: dict[str, Any], result: Any, err
     elif func_name == "vcp_projectforge" and kwargs.get("command"):
         target_hint = str(kwargs["command"])
         display_name = f"vcp_projectforge.{target_hint}"
+    elif func_name in {"vcp_godot_project", "vcp_godot_scene", "vcp_godot_runtime"} and kwargs.get("action"):
+        target_hint = str(kwargs["action"])
+        display_name = f"{func_name}.{target_hint}"
+    elif func_name == "vcp_godot_exec" and kwargs.get("command"):
+        target_hint = str(kwargs["command"])
+        display_name = f"vcp_godot_exec.{target_hint}"
+    elif func_name == "vcp_godot_status":
+        target_hint = str(kwargs.get("target_device") or "默认目标机")
     elif func_name == "vcp_recall_memory":
         ag = kwargs.get("agent_name") or (result.get("agentName") if isinstance(result, dict) else "") or "默认角色"
         q = str(kwargs.get("query") or "")[:36]
@@ -339,7 +348,8 @@ def build_app(
     state_dir: Path | None = None,
     shutdown_cb: Any = None,
 ) -> SecretEndpoint:
-    """构建带 17 个 VCP MCP 工具与快捷 Prompts 的 Streamable HTTP 应用。"""
+    """构建带 22 个 VCP MCP 工具（含 5 个 Godot 远程双模工具）与快捷 Prompts 的 Streamable HTTP 应用。"""
+    godot = GodotBridge(client)
     mcp = FastMCP(
         "VCP Gemini Bridge",
         instructions=(
@@ -351,7 +361,8 @@ def build_app(
             "3. 一键写回闭环：当对话达成重要结论、确立长期偏好/规则、排障收口或跨端信息值得保留时，"
             "务必在回复前/末尾主动调用 `vcp_save_memory(content=..., tags=[...], user_summary=..., assistant_summary=...)` 一次并发写入 DailyNote 长期日记与 OneRing 跨端流水。\n"
             "4. 多电脑设备锁与协同：当用户要操作某台电脑或切换目标机时，先调 `vcp_list_devices` 查看在线的 VCPChat 电脑；用 `vcp_lock_device(device=别名, action='lock')` 把当前对话锁定到指定电脑（`unlock` 解除，`status` 查看）。记忆/日记/OneRing 永远走主服务器，电脑本地工具（如 FileOperator、PowerShellExecutor、ScreenPilot）自动严格定向至锁定电脑，离线时绝不偷偷切去其他电脑！单次跨机可给 `vcp_call_tool` 传 `target_device`。\n"
-            "5. V工程协同用 `vcp_projectforge`；其他 VCP 插件先用 `vcp_list_tools` / `vcp_get_tool_detail` 查参数，再用 `vcp_call_tool` 执行。"
+            "5. Godot 远程控制（默认优先目标电脑如 home-pc）：先调 `vcp_godot_status` 查看 Godot 版本/工程/实时编辑器插件状态；项目管理、读写脚本、`--check-only` 检查、UID 与安装插件用 `vcp_godot_project`；场景树检查与节点增删改用 `vcp_godot_scene`（实时插件在线走 Undo/Redo，离线自动无头执行 `godot_operations.gd`）；启动编辑器/运行/停止/看日志/截图用 `vcp_godot_runtime`；扩展命令用 `vcp_godot_exec`。\n"
+            "6. V工程协同用 `vcp_projectforge`；其他 VCP 插件先用 `vcp_list_tools` / `vcp_get_tool_detail` 查参数，再用 `vcp_call_tool` 执行。"
         ),
         stateless_http=True,
         json_response=True,
@@ -774,6 +785,142 @@ def build_app(
             detail=detail,
         )
         return result if isinstance(result, dict) else {"result": format_result_text(result)}
+
+    @vcp_tool(read_only=True)
+    async def vcp_godot_status(
+        target_device: str = "",
+        project_path: str = "",
+        transport: str = "",
+    ) -> dict[str, Any]:
+        """探测目标电脑（默认跟随设备锁或 godotTargetDevice，如 home-pc）上的 Godot 引擎版本、运行进程、实时插件（vcp_godot_mcp）与默认工程状态。"""
+        return await godot.get_status(
+            target_device=target_device,
+            project_path=project_path,
+            lock_key=_MCP_LOCK_KEY.get(),
+            transport=transport,
+        )
+
+    @vcp_tool(read_only=False)
+    async def vcp_godot_project(
+        action: str,
+        project_path: str = "",
+        root_dir: str = "",
+        rel_path: str = "",
+        content: str = "",
+        backup: bool = True,
+        extensions: list[str] = Field(default_factory=list),
+        enable_addon: bool = False,
+        target_device: str = "",
+        transport: str = "",
+    ) -> dict[str, Any]:
+        """管理目标电脑 Godot 工程：action 支持 list_projects / info / list_files / read_file / write_file / check_script / get_uid / update_uids / install_addon（含目录穿越防护）。"""
+        return await godot.project_action(
+            action,
+            project_path=project_path,
+            root_dir=root_dir,
+            rel_path=rel_path,
+            content=content,
+            backup=backup,
+            extensions=extensions or None,
+            enable_addon=enable_addon,
+            target_device=target_device,
+            lock_key=_MCP_LOCK_KEY.get(),
+            transport=transport,
+        )
+
+    @vcp_tool(read_only=False)
+    async def vcp_godot_scene(
+        action: str,
+        project_path: str = "",
+        scene_path: str = "",
+        parent_path: str = ".",
+        node_path: str = "",
+        node_type: str = "",
+        node_name: str = "",
+        root_type: str = "Node3D",
+        script_path: str = "",
+        instance_path: str = "",
+        texture_path: str = "",
+        output_path: str = "",
+        save_as: str = "",
+        properties: dict[str, Any] = Field(default_factory=dict),
+        max_depth: int = 8,
+        include_properties: bool = False,
+        prefer_live: bool = True,
+        target_device: str = "",
+        transport: str = "",
+    ) -> dict[str, Any]:
+        """读写目标电脑 Godot 场景与节点树：action 支持 tree / create_scene / add_node / update_node / remove_node / attach_script / instantiate_scene / load_sprite / export_mesh_library / save_scene。实时插件在线优先走 Undo/Redo，离线自动无头执行。"""
+        return await godot.scene_action(
+            action,
+            project_path=project_path,
+            scene_path=scene_path,
+            parent_path=parent_path,
+            node_path=node_path,
+            node_type=node_type,
+            node_name=node_name,
+            root_type=root_type,
+            script_path=script_path,
+            instance_path=instance_path,
+            texture_path=texture_path,
+            output_path=output_path,
+            save_as=save_as,
+            properties=properties or None,
+            max_depth=max_depth,
+            include_properties=include_properties,
+            prefer_live=prefer_live,
+            target_device=target_device,
+            lock_key=_MCP_LOCK_KEY.get(),
+            transport=transport,
+        )
+
+    @vcp_tool(read_only=False, open_world=True)
+    async def vcp_godot_runtime(
+        action: str,
+        project_path: str = "",
+        scene_path: str = "",
+        headless: bool = False,
+        viewport: str = "3d",
+        expression: str = "",
+        wait_seconds: float = 0.0,
+        tail_lines: int = 80,
+        target_device: str = "",
+        transport: str = "",
+    ) -> dict[str, Any]:
+        """控制目标电脑 Godot 编辑器与运行态：action 支持 launch_editor / run_project / stop / logs / capture_screenshot / eval_script。stop 仅停止托管运行 PID，不误杀手动打开的编辑器。"""
+        return await godot.runtime_action(
+            action,
+            project_path=project_path,
+            scene_path=scene_path,
+            headless=headless,
+            viewport=viewport,
+            expression=expression,
+            wait_seconds=wait_seconds,
+            tail_lines=tail_lines,
+            target_device=target_device,
+            lock_key=_MCP_LOCK_KEY.get(),
+            transport=transport,
+        )
+
+    @vcp_tool(read_only=False, open_world=True)
+    async def vcp_godot_exec(
+        command: str,
+        params: dict[str, Any] = Field(default_factory=dict),
+        project_path: str = "",
+        prefer_live: bool = True,
+        target_device: str = "",
+        transport: str = "",
+    ) -> dict[str, Any]:
+        """高级通用 Godot 命令入口：将自定义 command 与 params 路由至实时编辑器插件或无头 godot_operations.gd。"""
+        return await godot.exec_raw(
+            command,
+            params or None,
+            project_path=project_path,
+            prefer_live=prefer_live,
+            target_device=target_device,
+            lock_key=_MCP_LOCK_KEY.get(),
+            transport=transport,
+        )
 
     @mcp.prompt()
     def vcp_memory_session(agent_name: str = "", topic: str = "") -> str:
