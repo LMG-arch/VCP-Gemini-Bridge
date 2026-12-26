@@ -9,5 +9,9 @@ native/host.exe
 *.local.json
 *.key
 *.log
+*.bak
+*.bak-*
+*.tmp
+godot_addon/**/*.uid
 .DS_Store
 Thumbs.db

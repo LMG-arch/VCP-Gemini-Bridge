@@ -1010,11 +1010,11 @@ class GodotBridgeTests(unittest.IsolatedAsyncioTestCase):
             state_dir = Path(tmp) / "state"
             saved = save_local_bridge_config({
                 "godotTargetDevice": "home-pc",
-                "godotExecutable": r"D:\app\Godot\godot_console.exe",
+                "godotExecutable": r"C:\Godot\godot_console.exe",
                 "godotProjectsRoot": r"D:\game",
                 "godotDefaultProject": r"D:\game\DemoProject",
                 "godotTransport": "auto",
-                "godotSshHost": "lmg-2",
+                "godotSshHost": "remote-pc",
                 "godotAddonPort": 6506,
                 "godotAddonToken": "godot-secret-tok",
             }, state_dir=state_dir)
@@ -1099,7 +1099,7 @@ class GodotBridgeTests(unittest.IsolatedAsyncioTestCase):
                 godot_target_device="home-pc",
                 godot_default_project=r"D:\game\Demo",
                 godot_transport="auto",
-                godot_ssh_host="lmg-2",
+                godot_ssh_host="remote-pc",
                 state_dir=Path(tmp) / "state",
             )
             client = VcpBridgeClient(settings, transport=httpx.MockTransport(handler))
@@ -1120,8 +1120,8 @@ class GodotBridgeTests(unittest.IsolatedAsyncioTestCase):
                 vcp_fail["flag"] = True
                 r3 = await bridge.get_status()
                 self.assertTrue(r3["godotFound"])
-                self.assertEqual(r3["transport"], "ssh-fallback:lmg-2")
-                self.assertEqual(ssh_calls, ["lmg-2"])
+                self.assertEqual(r3["transport"], "ssh-fallback:remote-pc")
+                self.assertEqual(ssh_calls, ["remote-pc"])
             finally:
                 await client.aclose()
 

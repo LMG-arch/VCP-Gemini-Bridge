@@ -213,10 +213,10 @@ if ($godotCfg -and (Test-Path -LiteralPath $godotCfg -PathType Leaf)) {{
     if ($cmdFound) {{ $godotExe = $cmdFound.Source }}
     if (-not $godotExe) {{
         $candidates = @(
-            'D:\\app\\Godot\\godot_console.exe',
-            'D:\\app\\Godot\\godot.exe',
             'C:\\Godot\\godot_console.exe',
             'C:\\Godot\\godot.exe',
+            'D:\\Godot\\godot_console.exe',
+            'D:\\Godot\\godot.exe',
             'C:\\Program Files\\Godot\\godot_console.exe',
             'C:\\Program Files\\Godot\\godot.exe'
         )

@@ -8,7 +8,13 @@ set "MOUNT_PATH=/vcp"
 set "TS=C:\Program Files\Tailscale\tailscale.exe"
 if not exist "%TS%" set "TS=tailscale.exe"
 
-for /f "usebackq delims=" %%H in (`powershell -NoProfile -Command "(tailscale status --json | ConvertFrom-Json).Self.DNSName.TrimEnd('.').ToLowerInvariant()"`) do set "HOST=%%H"
+if not exist ".venv\Scripts\python.exe" (
+  echo [错误] 未检测到虚拟环境 .venv，请先双击运行 setup.bat 完成安装。
+  pause >nul
+  exit /b 1
+)
+
+for /f "usebackq delims=" %%H in (`powershell -NoProfile -Command "$ts='%TS%'; try { ((& $ts status --json) | ConvertFrom-Json).Self.DNSName.TrimEnd('.').ToLowerInvariant() } catch { '' }"`) do set "HOST=%%H"
 if "%HOST%"=="" (
   echo [错误] 无法获取本机 Tailscale 主机名，请确认 Tailscale 已登录并开启 MagicDNS。
   pause >nul
