@@ -6,12 +6,19 @@ import asyncio
 from datetime import datetime
 import json
 import os
+import random
 import re
 import time
 from typing import Any
 
 import httpx
 
+from bridge_logging import (
+    BridgeMetrics,
+    append_bridge_event,
+    record_trace_attempt,
+    record_trace_timing,
+)
 from vcp_config import (
     ConfigError,
     VcpSettings,
@@ -282,15 +289,29 @@ class VcpBridgeClient:
         self._http_loop: asyncio.AbstractEventLoop | None = None
         self._state_dir = state_dir or settings.state_dir
         self._device_locks: dict[str, dict[str, Any]] = {}
-        self._load_device_locks()
+        self._locks_sig: tuple[int, int] | None = None
+        self._health_cache: tuple[float, dict[str, Any]] | None = None
+        self._devices_cache: dict[bool, tuple[float, dict[str, Any]]] = {}
+        self.metrics = BridgeMetrics()
+        self._load_device_locks(force=True)
 
     def _locks_path(self) -> Path | None:
         return (self._state_dir / "device-locks.json") if self._state_dir else None
 
-    def _load_device_locks(self) -> None:
+    def _load_device_locks(self, *, force: bool = False) -> None:
         path = self._locks_path()
-        if not path or not path.is_file():
+        if not path:
             self._device_locks = {}
+            self._locks_sig = None
+            return
+        try:
+            st = path.stat()
+        except OSError:
+            self._device_locks = {}
+            self._locks_sig = None
+            return
+        sig = (st.st_mtime_ns, st.st_size)
+        if not force and self._locks_sig == sig:
             return
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -301,8 +322,10 @@ class VcpBridgeClient:
                     for k, v in raw.items()
                     if isinstance(v, dict) and str(v.get("device") or "").strip()
                 }
+            self._locks_sig = sig
         except (OSError, ValueError):
             self._device_locks = {}
+            self._locks_sig = None
 
     def _save_device_locks(self) -> None:
         path = self._locks_path()
@@ -314,8 +337,19 @@ class VcpBridgeClient:
             payload = {"locks": self._device_locks, "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             os.replace(tmp, path)
+            st = path.stat()
+            self._locks_sig = (st.st_mtime_ns, st.st_size)
         except OSError:
             pass
+
+    def get_metrics(self) -> dict[str, Any]:
+        """返回客户端连接与请求延迟实时指标快照。"""
+        return self.metrics.snapshot()
+
+    def invalidate_caches(self) -> None:
+        """手动清空客户端短周期健康/设备缓存。"""
+        self._health_cache = None
+        self._devices_cache.clear()
 
     def get_session_lock(self, lock_key: str = "default") -> dict[str, Any] | None:
         """读取指定会话锁；优先精确匹配，其次回退 'default' 全局锁。"""
@@ -403,18 +437,39 @@ class VcpBridgeClient:
         loop = asyncio.get_running_loop()
         if self._http_client is None or self._http_client.is_closed or self._http_loop is not loop:
             self._http_client = httpx.AsyncClient(
-                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
+                limits=httpx.Limits(max_connections=48, max_keepalive_connections=24, keepalive_expiry=90.0),
                 follow_redirects=False,
+                http2=False,
                 transport=self._transport,
             )
             self._http_loop = loop
         return self._http_client
 
+    async def _reset_http_client(self) -> None:
+        """发生底层连接故障时安全重建连接池，避免反复复用已失效的 keep-alive 套接字。"""
+        if self._transport is not None:
+            return
+        client = self._http_client
+        self._http_client = None
+        self._http_loop = None
+        if client is not None and not client.is_closed:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+
     async def warmup(self) -> None:
         """预热 Agent 注册表、插件清单与底层 HTTP 连接池，消除冷启动第一跳延迟。"""
         self._get_http_client()
-        await asyncio.to_thread(load_agents, self.settings)
-        await asyncio.to_thread(scan_vcp_plugins, self.settings)
+        await asyncio.gather(
+            asyncio.to_thread(load_agents, self.settings),
+            asyncio.to_thread(scan_vcp_plugins, self.settings),
+        )
+        # 后台轻量探测一次（失败不阻塞启动），提前建立本机回环 keep-alive 连接
+        try:
+            await self.probe_health(force=True)
+        except Exception:
+            pass
 
     async def aclose(self) -> None:
         """优雅释放持久 HTTP 连接池资源。"""
@@ -432,33 +487,195 @@ class VcpBridgeClient:
         payload: dict[str, Any],
         timeout_seconds: float,
         service_label: str,
+        service_key: str = "http",
+        target_device: str = "",
+        device_source: str = "",
         retry_on_read_error: bool = False,
     ) -> httpx.Response:
-        """发送 JSON POST 请求；区分连不通/通信中断/超时语义，并仅对显式幂等调用做瞬断短重试。"""
-        attempts = 3 if retry_on_read_error else 1
-        for attempt in range(attempts):
+        """发送 JSON POST 请求；区分连接/读取/写入/超时，支持连接重建与指数退避重试，并写入 trace/metrics。"""
+        max_retries = int(getattr(self.settings, "http_retry_count", 2) or 0)
+        attempts = (1 + max_retries) if retry_on_read_error else 1
+        connect_timeout = float(getattr(self.settings, "http_connect_timeout", 5.0) or 5.0)
+        effective_connect = min(connect_timeout, max(1.0, float(timeout_seconds)))
+        req_timeout = httpx.Timeout(
+            timeout=timeout_seconds,
+            connect=effective_connect,
+            read=timeout_seconds,
+            write=min(20.0, max(5.0, timeout_seconds)),
+            pool=5.0,
+        )
+        overall_start = time.perf_counter()
+        retries_used = 0
+        last_err_text = ""
+
+        for attempt in range(1, attempts + 1):
             client = self._get_http_client()
+            t0 = time.perf_counter()
             try:
-                return await client.post(
+                response = await client.post(
                     url,
                     headers=headers,
                     json=payload,
-                    timeout=httpx.Timeout(timeout_seconds),
+                    timeout=req_timeout,
                 )
-            except httpx.TimeoutException:
-                raise VcpClientError(f"{service_label}调用超时（超过 {timeout_seconds:.0f} 秒）。") from None
-            except httpx.ConnectError:
-                raise VcpClientError(f"无法连接{service_label}（服务可能未启动或端口不可达）。") from None
-            except (httpx.ReadError, httpx.RemoteProtocolError) as exc:
-                if attempt + 1 < attempts:
-                    await asyncio.sleep(0.3 * (attempt + 1))
+                dur_ms = int((time.perf_counter() - t0) * 1000)
+                is_transient_5xx = retry_on_read_error and response.status_code in (502, 503, 504) and attempt < attempts
+                record_trace_attempt(
+                    service=service_key,
+                    target_url=url,
+                    attempt=attempt,
+                    duration_ms=dur_ms,
+                    status_code=response.status_code,
+                    ok=not response.is_error,
+                    retry_reason=f"HTTP {response.status_code} 瞬态错误" if is_transient_5xx else "",
+                    target_device=target_device,
+                    device_source=device_source,
+                    transport=service_key,
+                )
+                if is_transient_5xx:
+                    retries_used += 1
+                    delay = min(1.5, 0.25 * (2 ** (attempt - 1)) + random.uniform(0.0, 0.12))
+                    await asyncio.to_thread(
+                        append_bridge_event,
+                        self._state_dir,
+                        level="warn",
+                        module="http",
+                        message=f"{service_label}返回 HTTP {response.status_code}，正在第 {attempt}/{attempts - 1} 次退避重试（{delay:.2f}s）",
+                        detail={"url": url, "service": service_key, "httpStatus": response.status_code, "targetDevice": target_device},
+                        configured_level=self.settings.log_level,
+                    )
+                    await asyncio.sleep(delay)
                     continue
-                raise VcpClientError(
-                    f"与{service_label}通信中断（{type(exc).__name__}，后端可能正在重启）。"
-                ) from None
+                total_ms = int((time.perf_counter() - overall_start) * 1000)
+                record_trace_timing(f"{service_key}Ms", total_ms)
+                self.metrics.record(
+                    service_key,
+                    total_ms,
+                    ok=not response.is_error,
+                    retries=retries_used,
+                    error=f"HTTP {response.status_code}" if response.is_error else "",
+                )
+                return response
+            except httpx.TimeoutException as exc:
+                dur_ms = int((time.perf_counter() - t0) * 1000)
+                err_name = type(exc).__name__
+                last_err_text = f"{service_label}调用超时（{err_name}，超过 {timeout_seconds:.0f} 秒）。"
+                record_trace_attempt(
+                    service=service_key,
+                    target_url=url,
+                    attempt=attempt,
+                    duration_ms=dur_ms,
+                    ok=False,
+                    error=last_err_text,
+                    target_device=target_device,
+                    device_source=device_source,
+                    transport=service_key,
+                )
+                total_ms = int((time.perf_counter() - overall_start) * 1000)
+                record_trace_timing(f"{service_key}Ms", total_ms)
+                self.metrics.record(service_key, total_ms, ok=False, retries=retries_used, error=last_err_text)
+                await asyncio.to_thread(
+                    append_bridge_event,
+                    self._state_dir,
+                    level="error",
+                    module="http",
+                    message=last_err_text,
+                    detail={"url": url, "service": service_key, "timeoutSeconds": timeout_seconds, "targetDevice": target_device},
+                    configured_level=self.settings.log_level,
+                )
+                raise VcpClientError(last_err_text) from None
+            except (httpx.ConnectError, httpx.PoolTimeout) as exc:
+                dur_ms = int((time.perf_counter() - t0) * 1000)
+                err_name = type(exc).__name__
+                # ConnectError 表示请求尚未发出，对幂等请求与安全重连做一次短退避重试
+                can_retry = attempt < attempts
+                last_err_text = f"无法连接{service_label}（{err_name}，服务可能未启动或端口不可达）。"
+                record_trace_attempt(
+                    service=service_key,
+                    target_url=url,
+                    attempt=attempt,
+                    duration_ms=dur_ms,
+                    ok=False,
+                    error=last_err_text,
+                    retry_reason="重建连接池重试" if can_retry else "",
+                    target_device=target_device,
+                    device_source=device_source,
+                    transport=service_key,
+                )
+                if can_retry:
+                    retries_used += 1
+                    await self._reset_http_client()
+                    delay = min(1.2, 0.2 * (2 ** (attempt - 1)) + random.uniform(0.0, 0.1))
+                    await asyncio.sleep(delay)
+                    continue
+                total_ms = int((time.perf_counter() - overall_start) * 1000)
+                record_trace_timing(f"{service_key}Ms", total_ms)
+                self.metrics.record(service_key, total_ms, ok=False, retries=retries_used, error=last_err_text)
+                await asyncio.to_thread(
+                    append_bridge_event,
+                    self._state_dir,
+                    level="error",
+                    module="http",
+                    message=last_err_text,
+                    detail={"url": url, "service": service_key, "errorType": err_name, "targetDevice": target_device},
+                    configured_level=self.settings.log_level,
+                )
+                raise VcpClientError(last_err_text) from None
+            except (httpx.ReadError, httpx.RemoteProtocolError) as exc:
+                dur_ms = int((time.perf_counter() - t0) * 1000)
+                err_name = type(exc).__name__
+                can_retry = attempt < attempts
+                last_err_text = f"与{service_label}通信中断（{err_name}，后端可能正在重启或连接被重置）。"
+                record_trace_attempt(
+                    service=service_key,
+                    target_url=url,
+                    attempt=attempt,
+                    duration_ms=dur_ms,
+                    ok=False,
+                    error=last_err_text,
+                    retry_reason="通信中断退避重试" if can_retry else "",
+                    target_device=target_device,
+                    device_source=device_source,
+                    transport=service_key,
+                )
+                if can_retry:
+                    retries_used += 1
+                    await self._reset_http_client()
+                    delay = min(1.5, 0.25 * (2 ** (attempt - 1)) + random.uniform(0.0, 0.12))
+                    await asyncio.to_thread(
+                        append_bridge_event,
+                        self._state_dir,
+                        level="warn",
+                        module="http",
+                        message=f"与{service_label}通信中断（{err_name}），正在第 {attempt}/{attempts - 1} 次重连重试",
+                        detail={"url": url, "service": service_key, "targetDevice": target_device},
+                        configured_level=self.settings.log_level,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                total_ms = int((time.perf_counter() - overall_start) * 1000)
+                record_trace_timing(f"{service_key}Ms", total_ms)
+                self.metrics.record(service_key, total_ms, ok=False, retries=retries_used, error=last_err_text)
+                raise VcpClientError(last_err_text) from None
             except httpx.HTTPError as exc:
-                raise VcpClientError(f"请求{service_label}失败（{type(exc).__name__}）。") from None
-        raise VcpClientError(f"请求{service_label}失败。")
+                dur_ms = int((time.perf_counter() - t0) * 1000)
+                last_err_text = f"请求{service_label}失败（{type(exc).__name__}）。"
+                record_trace_attempt(
+                    service=service_key,
+                    target_url=url,
+                    attempt=attempt,
+                    duration_ms=dur_ms,
+                    ok=False,
+                    error=last_err_text,
+                    target_device=target_device,
+                    device_source=device_source,
+                    transport=service_key,
+                )
+                total_ms = int((time.perf_counter() - overall_start) * 1000)
+                record_trace_timing(f"{service_key}Ms", total_ms)
+                self.metrics.record(service_key, total_ms, ok=False, retries=retries_used, error=last_err_text)
+                raise VcpClientError(last_err_text) from None
+        raise VcpClientError(last_err_text or f"请求{service_label}失败。")
 
     async def call_human_tool(
         self,
@@ -480,8 +697,10 @@ class VcpBridgeClient:
             raise VcpClientError("HumanTool 地址不符合安全回环或 HTTPS 约束。")
 
         effective_args = dict(arguments) if isinstance(arguments, dict) else {}
+        chosen_device = ""
+        device_source = "server-local" if not is_device_routable_tool(clean_name) else "auto"
         if lock_key or target_device or self.settings.default_target_device or self._device_locks:
-            chosen_device, _source = self.resolve_target_device(
+            chosen_device, device_source = self.resolve_target_device(
                 clean_name,
                 explicit_device=target_device,
                 lock_key=lock_key or "default",
@@ -489,6 +708,9 @@ class VcpBridgeClient:
             )
             if chosen_device and "_target_device" not in effective_args:
                 effective_args["_target_device"] = chosen_device
+        elif isinstance(effective_args.get("_target_device"), str) and effective_args["_target_device"].strip():
+            chosen_device = effective_args["_target_device"].strip()
+            device_source = "arg"
 
         url = f"{self.settings.human_tool_url}/v1/human/tool"
         payload = {"name": clean_name, "arguments": effective_args}
@@ -502,6 +724,9 @@ class VcpBridgeClient:
             payload=payload,
             timeout_seconds=timeout_seconds,
             service_label="HumanTool 服务",
+            service_key="humanTool",
+            target_device=chosen_device,
+            device_source=device_source,
             retry_on_read_error=retry_on_read_error,
         )
 
@@ -539,6 +764,8 @@ class VcpBridgeClient:
             payload=body,
             timeout_seconds=timeout_seconds,
             service_label="VCP 主服务",
+            service_key="memoryApi",
+            device_source="server-local",
             retry_on_read_error=True,
         )
 
@@ -561,18 +788,31 @@ class VcpBridgeClient:
             raise VcpClientError("记忆检索返回格式异常。")
         return data
 
-    async def probe_health(self) -> dict[str, Any]:
-        """并发探测 VCP 各核心通道健康状况与资源规模。"""
+    async def probe_health(self, *, force: bool = False) -> dict[str, Any]:
+        """并发探测 VCP 各核心通道健康状况、真实延迟与资源规模（带 2.5s 短缓存防并发风暴）。"""
+        now = time.monotonic()
+        if not force and self._health_cache and (now - self._health_cache[0]) < 2.5:
+            cached = dict(self._health_cache[1])
+            cached["metrics"] = self.metrics.snapshot()
+            return cached
+
         health: dict[str, Any] = {
             "memoryApi": False,
             "humanTool": False,
             "antigravityBridge": False,
             "projectForge": False,
         }
+        latencies: dict[str, int | None] = {
+            "memoryApiMs": None,
+            "humanToolMs": None,
+            "antigravityBridgeMs": None,
+            "projectForgeMs": None,
+        }
 
-        async def _probe_memory() -> bool:
+        async def _probe_memory() -> tuple[bool, int | None]:
             if not (self.settings.memory_token and is_endpoint_allowed(self.settings.vcp_url)):
-                return False
+                return False, None
+            t0 = time.perf_counter()
             try:
                 res = await self._get_http_client().post(
                     f"{self.settings.vcp_url}/v1/memory/search",
@@ -583,13 +823,15 @@ class VcpBridgeClient:
                     json={},
                     timeout=httpx.Timeout(3.0),
                 )
-                return res.status_code in (200, 400)
+                ms = int((time.perf_counter() - t0) * 1000)
+                return res.status_code in (200, 400), ms
             except httpx.HTTPError:
-                return False
+                return False, int((time.perf_counter() - t0) * 1000)
 
-        async def _probe_bridge() -> tuple[bool, bool]:
+        async def _probe_bridge() -> tuple[bool, bool, int | None]:
             if not self.settings.human_tool_token:
-                return False, False
+                return False, False, None
+            t0 = time.perf_counter()
             try:
                 res = await self.call_human_tool(
                     "AntigravityBridge",
@@ -597,25 +839,33 @@ class VcpBridgeClient:
                     timeout_seconds=4.0,
                     retry_on_read_error=True,
                 )
-                return True, bool(isinstance(res, dict) and (res.get("status") == "success" or res.get("result")))
+                ms = int((time.perf_counter() - t0) * 1000)
+                return True, bool(isinstance(res, dict) and (res.get("status") == "success" or res.get("result"))), ms
             except VcpClientError as exc:
-                return ("HTTP 4" in str(exc) or "HTTP 5" in str(exc)), False
+                ms = int((time.perf_counter() - t0) * 1000)
+                return ("HTTP 4" in str(exc) or "HTTP 5" in str(exc)), False, ms
 
-        async def _probe_pf() -> tuple[bool, bool]:
+        async def _probe_pf() -> tuple[bool, bool, int | None]:
             if not self.settings.human_tool_token:
-                return False, False
+                return False, False, None
+            t0 = time.perf_counter()
             try:
+                agents_state_for_probe = load_agents(self.settings)
+                active_rec = _resolve_agent_record(agents_state_for_probe, None)
+                probe_maid = str((active_rec or {}).get("maid") or (active_rec or {}).get("name") or "Nova").strip() or "Nova"
                 pf = await self.call_human_tool(
                     "ProjectForge",
-                    {"command": "ListWorkspaces"},
+                    {"command": "ListWorkspaces", "maid": probe_maid},
                     timeout_seconds=5.0,
                     retry_on_read_error=True,
                 )
-                return True, not (isinstance(pf, dict) and pf.get("status") == "error")
+                ms = int((time.perf_counter() - t0) * 1000)
+                return True, not (isinstance(pf, dict) and pf.get("status") == "error"), ms
             except VcpClientError as exc:
-                return ("HTTP 4" in str(exc) or "HTTP 5" in str(exc)), False
+                ms = int((time.perf_counter() - t0) * 1000)
+                return ("HTTP 4" in str(exc) or "HTTP 5" in str(exc)), False, ms
 
-        mem_ok, (ht_bridge, bridge_ok), (ht_pf, pf_ok) = await asyncio.gather(
+        (mem_ok, mem_ms), (ht_bridge, bridge_ok, bridge_ms), (ht_pf, pf_ok, pf_ms) = await asyncio.gather(
             _probe_memory(),
             _probe_bridge(),
             _probe_pf(),
@@ -624,18 +874,27 @@ class VcpBridgeClient:
         health["humanTool"] = bool(ht_bridge or ht_pf)
         health["antigravityBridge"] = bridge_ok
         health["projectForge"] = pf_ok if health["humanTool"] else False
+        latencies["memoryApiMs"] = mem_ms
+        latencies["antigravityBridgeMs"] = bridge_ms
+        latencies["projectForgeMs"] = pf_ms
+        ht_candidates = [x for x in (bridge_ms, pf_ms) if x is not None]
+        latencies["humanToolMs"] = min(ht_candidates) if ht_candidates else None
 
         agents_state = load_agents(self.settings)
         plugins = scan_vcp_plugins(self.settings)
         callable_plugins = [p for p in plugins if p["callable"]]
-        return {
+        payload = {
             "health": health,
+            "latencies": latencies,
             "activeAgent": agents_state.get("activeAgent") or "",
             "agentCount": len(agents_state.get("agents") or []),
             "pluginCount": len(plugins),
             "callablePluginCount": len(callable_plugins),
+            "metrics": self.metrics.snapshot(),
             "config": self.settings.public_summary(),
         }
+        self._health_cache = (time.monotonic(), payload)
+        return dict(payload)
 
     def list_agents(self) -> dict[str, Any]:
         """列出可用 VCP Agent 及其路由与记忆配置概要。"""
@@ -788,7 +1047,7 @@ class VcpBridgeClient:
                         "maxChars": max(1000, min(16000, int(max_chars))),
                     },
                     timeout_seconds=12.0,
-                    retry_on_read_error=True,
+                    retry_on_read_error=(mode == "native"),
                 )
                 parsed = unwrap_tool_payload(raw)
                 if isinstance(parsed, dict) and parsed.get("source") == "vcp-native-rag":
@@ -1424,12 +1683,21 @@ class VcpBridgeClient:
             "note": "实时在线状态需重载 VCPToolBox 使 ShadowDistributedRouter v0.3.0 管理命令生效。",
         }
 
-    async def list_devices(self, *, online_only: bool = False) -> dict[str, Any]:
-        """查询全部已登记与实时在线的 VCPChat 分布式电脑设备。"""
+    async def list_devices(self, *, online_only: bool = False, force: bool = False) -> dict[str, Any]:
+        """查询全部已登记与实时在线的 VCPChat 分布式电脑设备（带 2.0s 短缓存防并发风暴）。"""
+        cache_flag = bool(online_only)
+        now = time.monotonic()
+        if not force:
+            cached = self._devices_cache.get(cache_flag)
+            if cached and (now - cached[0]) < 2.0:
+                data = dict(cached[1])
+                data["defaultTargetDevice"] = self.settings.default_target_device
+                data["sessionLocks"] = self.list_session_locks()
+                return data
         try:
             raw = await self.call_human_tool(
                 "ShadowDistributedRouter",
-                {"command": "list_devices", "onlineOnly": bool(online_only)},
+                {"command": "list_devices", "onlineOnly": cache_flag},
                 timeout_seconds=12.0,
                 retry_on_read_error=True,
             )
@@ -1438,12 +1706,13 @@ class VcpBridgeClient:
                 raise VcpClientError(str(payload.get("error") or "ShadowDistributedRouter 返回错误"))
             if isinstance(payload, dict) and "devices" in payload:
                 payload["source"] = "shadow-distributed-router"
+                self._devices_cache[cache_flag] = (time.monotonic(), dict(payload))
                 payload["defaultTargetDevice"] = self.settings.default_target_device
                 payload["sessionLocks"] = self.list_session_locks()
                 return payload
         except VcpClientError:
             pass
-        fallback = self._read_aliases_fallback(online_only=online_only)
+        fallback = self._read_aliases_fallback(online_only=cache_flag)
         fallback["defaultTargetDevice"] = self.settings.default_target_device
         fallback["sessionLocks"] = self.list_session_locks()
         return fallback
@@ -1452,6 +1721,7 @@ class VcpBridgeClient:
         """更新指定设备的友好别名、备注、启停开关或可选工具白黑名单。"""
         args = {"command": "update_device", **(payload or {})}
         raw = await self.call_human_tool("ShadowDistributedRouter", args, timeout_seconds=15.0)
+        self._devices_cache.clear()
         res = unwrap_tool_payload(raw)
         if isinstance(res, dict) and res.get("status") == "error":
             raise VcpClientError(str(res.get("error") or "更新设备失败。"))
@@ -1464,6 +1734,7 @@ class VcpBridgeClient:
             {"command": "cleanup_stale"},
             timeout_seconds=15.0,
         )
+        self._devices_cache.clear()
         res = unwrap_tool_payload(raw)
         if isinstance(res, dict) and res.get("status") == "error":
             raise VcpClientError(str(res.get("error") or "清理僵尸设备失败。"))
@@ -1541,3 +1812,481 @@ class VcpBridgeClient:
             "onlineDevices": online_labels,
             "message": f"已将当前对话（{key}）锁定到电脑「{target}」（{canonical_name}）。记忆/日记工具仍走主服务器，电脑本地工具将严格定向至该设备。",
         }
+
+    # === 计算机控制一等封装（PowerShell / 文件 / 搜索 / 桌面 GUI） ===
+
+    async def computer_exec(
+        self,
+        *,
+        action: str = "run",
+        script: str = "",
+        working_directory: str = "",
+        terminal_id: str = "",
+        terminal_label: str = "",
+        terminal_target: str = "",
+        new_session: bool = False,
+        return_mode: str = "",
+        require_admin: bool = False,
+        is_long_running: bool = False,
+        task_id: str = "",
+        max_lines: int = 200,
+        tail_chars: int = 4000,
+        target_device: str = "",
+        lock_key: str = "",
+    ) -> dict[str, Any]:
+        """在目标 VCPChat 电脑（或 target_device='server' 主服务器）执行 PowerShell 命令或管理终端池。"""
+        act = str(action or "run").strip().lower()
+        is_server = str(target_device or "").strip().lower() == "server"
+
+        if is_server:
+            if act != "run":
+                raise VcpClientError("server（ServerPowerShellExecutor）仅支持 action='run'。")
+            cmd_text = str(script or "").strip()
+            if not cmd_text:
+                raise VcpClientError("执行命令时 script 不能为空。")
+            if working_directory.strip():
+                safe_wd = working_directory.strip().replace("'", "''")
+                cmd_text = f"Set-Location -LiteralPath '{safe_wd}'\n{cmd_text}"
+            raw = await self.call_human_tool(
+                "ServerPowerShellExecutor",
+                {
+                    "command": cmd_text,
+                    "executionType": "background" if is_long_running else "blocking",
+                },
+                timeout_seconds=115.0,
+            )
+            parsed = unwrap_tool_payload(raw)
+            return parsed if isinstance(parsed, dict) else {"result": format_result_text(parsed)}
+
+        cmd_map = {
+            "run": "ExecutePowerShell",
+            "query": "QueryVisible",
+            "interrupt": "InterruptPowerShell",
+            "list_terminals": "ListTerminals",
+            "bg_query": "QueryBackgroundTask",
+            "bg_list": "ListBackgroundTasks",
+            "bg_cancel": "CancelBackgroundTask",
+            "end_interactive": "EndInteractive",
+        }
+        vcp_cmd = cmd_map.get(act)
+        if not vcp_cmd:
+            raise VcpClientError(f"不支持的终端动作 action='{act}'。可选：{', '.join(cmd_map)}")
+
+        args: dict[str, Any] = {"command": vcp_cmd}
+        if act == "run":
+            ps_body = str(script or "").strip()
+            if not ps_body:
+                raise VcpClientError("action='run' 时 script 不能为空。")
+            if working_directory.strip():
+                safe_wd = working_directory.strip().replace("'", "''")
+                ps_body = f"Set-Location -LiteralPath '{safe_wd}'\n{ps_body}"
+            args["powershell"] = ps_body
+            if new_session:
+                args["newSession"] = True
+            if require_admin:
+                args["requireAdmin"] = True
+            if is_long_running:
+                args["isLongRunning"] = True
+            if return_mode in {"delta", "full"}:
+                args["returnMode"] = return_mode
+            if terminal_label.strip():
+                args["terminalLabel"] = terminal_label.strip()[:32]
+        elif act == "query":
+            args["maxLines"] = max(1, min(2000, int(max_lines or 200)))
+        elif act in {"bg_query", "bg_cancel"}:
+            if not str(task_id or "").strip():
+                raise VcpClientError(f"action='{act}' 时必须提供 task_id。")
+            args["taskId"] = str(task_id).strip()
+            if act == "bg_query":
+                args["tailChars"] = max(100, min(65536, int(tail_chars or 4000)))
+
+        if terminal_id.strip():
+            args["terminalId"] = terminal_id.strip()
+        if terminal_target in {"sidebar", "window"}:
+            args["terminalTarget"] = terminal_target
+
+        idempotent = act in {"query", "list_terminals", "bg_query", "bg_list"}
+        raw = await self.call_human_tool(
+            "PowerShellExecutor",
+            args,
+            timeout_seconds=115.0 if not idempotent else 20.0,
+            retry_on_read_error=idempotent,
+            target_device=target_device,
+            lock_key=lock_key,
+        )
+        parsed = unwrap_tool_payload(raw)
+        return parsed if isinstance(parsed, dict) else {"result": format_result_text(parsed)}
+
+    async def computer_file(
+        self,
+        *,
+        action: str,
+        path: str = "",
+        content: str = "",
+        dest: str = "",
+        lines: str = "",
+        target: str = "",
+        replace: str = "",
+        show_hidden: bool = False,
+        url: str = "",
+        file_name: str = "",
+        target_device: str = "",
+        lock_key: str = "",
+    ) -> dict[str, Any]:
+        """在目标 VCPChat 电脑（或 target_device='server' 主服务器）执行文件管理操作。"""
+        act = str(action or "").strip().lower()
+        is_server = str(target_device or "").strip().lower() == "server"
+        tool_name = "ServerFileOperator" if is_server else "FileOperator"
+
+        cmd_map = {
+            "allowed_dirs": "ListAllowedDirectories",
+            "list": "ListDirectory",
+            "info": "FileInfo",
+            "read": "ReadFile",
+            "write": "WriteFile",
+            "append": "AppendFile",
+            "edit": "EditFile",
+            "diff": "ApplyDiff",
+            "mkdir": "CreateDirectory",
+            "copy": "CopyFile",
+            "move": "MoveFile",
+            "rename": "RenameFile",
+            "delete": "DeleteFile",
+            "web_read": "WebReadFile",
+            "download": "DownloadFile",
+        }
+        vcp_cmd = cmd_map.get(act)
+        if not vcp_cmd:
+            raise VcpClientError(f"不支持的文件动作 action='{act}'。可选：{', '.join(cmd_map)}")
+
+        args: dict[str, Any] = {"command": vcp_cmd}
+        p = str(path or "").strip()
+        d = str(dest or "").strip()
+
+        def _require(val: str, label: str) -> str:
+            if not val:
+                raise VcpClientError(f"action='{act}' 必须提供参数 {label}。")
+            return val
+
+        if act == "list":
+            args["directoryPath"] = _require(p, "path")
+            if show_hidden:
+                args["showHidden"] = True
+        elif act == "mkdir":
+            args["directoryPath"] = _require(p, "path")
+        elif act == "info":
+            args["filePath"] = _require(p, "path")
+        elif act == "read":
+            args["filePath"] = _require(p, "path")
+            if lines.strip():
+                args["lines"] = lines.strip()
+        elif act in {"write", "append", "edit"}:
+            args["filePath"] = _require(p, "path")
+            args["content"] = content
+        elif act == "diff":
+            args["filePath"] = _require(p, "path")
+            args["target"] = _require(target, "target")
+            args["replace"] = replace
+        elif act in {"copy", "move", "rename"}:
+            args["sourcePath"] = _require(p, "path")
+            args["destinationPath"] = _require(d, "dest")
+        elif act == "delete":
+            args["filePath"] = _require(p, "path")
+        elif act == "web_read":
+            args["url"] = _require(str(url or "").strip(), "url")
+            if lines.strip():
+                args["lines"] = lines.strip()
+        elif act == "download":
+            args["url"] = _require(str(url or "").strip(), "url")
+            if d or p:
+                args["downloadDir"] = d or p
+            if file_name.strip():
+                args["fileName"] = file_name.strip()
+
+        idempotent = act in {"allowed_dirs", "list", "info", "read", "web_read"}
+        raw = await self.call_human_tool(
+            tool_name,
+            args,
+            timeout_seconds=60.0 if idempotent else 115.0,
+            retry_on_read_error=idempotent,
+            target_device="" if is_server else target_device,
+            lock_key="" if is_server else lock_key,
+        )
+        parsed = unwrap_tool_payload(raw)
+        return parsed if isinstance(parsed, dict) else {"result": format_result_text(parsed)}
+
+    async def computer_search(
+        self,
+        *,
+        query: str,
+        mode: str = "code",
+        search_path: str = "",
+        include: str = "",
+        is_regex: bool = False,
+        case_sensitive: bool = False,
+        whole_word: bool = False,
+        context_lines: int = 2,
+        max_results: int = 50,
+        target_device: str = "",
+        lock_key: str = "",
+    ) -> dict[str, Any]:
+        """在目标电脑（或 target_device='server'）搜索文件（Everything）或代码内容（ripgrep）。"""
+        clean_q = str(query or "").strip()
+        if not clean_q:
+            raise VcpClientError("参数 query 不能为空。")
+        m = str(mode or "code").strip().lower()
+        is_server = str(target_device or "").strip().lower() == "server"
+        limit = max(1, min(500, int(max_results or 50)))
+
+        if m == "file":
+            tool_name = "ServerSearchController" if is_server else "LocalSearchController"
+            args: dict[str, Any] = {"command": "search", "query": clean_q, "maxResults": limit}
+        elif m == "code":
+            tool_name = "ServerCodeSearcher" if is_server else "CodeSearcher"
+            args = {
+                "query": clean_q,
+                "is_regex": bool(is_regex),
+                "case_sensitive": bool(case_sensitive),
+                "whole_word": bool(whole_word),
+                "context_lines": max(0, min(20, int(context_lines or 0))),
+                "max_results": limit,
+            }
+            if search_path.strip():
+                args["search_path"] = search_path.strip()
+            if include.strip():
+                args["include"] = include.strip()
+        else:
+            raise VcpClientError("mode 仅支持 'code' 或 'file'。")
+
+        raw = await self.call_human_tool(
+            tool_name,
+            args,
+            timeout_seconds=45.0,
+            retry_on_read_error=True,
+            target_device="" if is_server else target_device,
+            lock_key="" if is_server else lock_key,
+        )
+        parsed = unwrap_tool_payload(raw)
+        return parsed if isinstance(parsed, dict) else {"result": format_result_text(parsed)}
+
+    async def computer_desktop(
+        self,
+        *,
+        action: str = "capture",
+        x: float = 0.0,
+        y: float = 0.0,
+        button: str = "left",
+        clicks: int = 1,
+        text: str = "",
+        enter: bool = False,
+        direction: str = "down",
+        amount: int = 3,
+        window_title: str = "",
+        process_name: str = "",
+        hwnd: int = 0,
+        element_id: str = "",
+        name: str = "",
+        automation_id: str = "",
+        control_type: str = "",
+        ui_action: str = "",
+        description: str = "",
+        verify_text: str = "",
+        match_mode: str = "fuzzy",
+        index: int = 1,
+        background: bool = False,
+        relative_to_window: bool = False,
+        report_changes: bool = False,
+        max_depth: int = 5,
+        max_items: int = 80,
+        ocr: bool = False,
+        save: bool = False,
+        filename: str = "",
+        image_format: str = "jpeg",
+        quality: int = 75,
+        timeout_ms: int = 5000,
+        url: str = "",
+        target_device: str = "",
+        lock_key: str = "",
+    ) -> dict[str, Any]:
+        """控制目标 VCPChat 电脑桌面 GUI（ScreenPilot）或打开侧栏浏览器（LoomController）。"""
+        act = str(action or "capture").strip().lower()
+        if act == "open_browser":
+            clean_url = str(url or "").strip()
+            if not clean_url:
+                raise VcpClientError("action='open_browser' 必须提供 url。")
+            raw = await self.call_human_tool(
+                "LoomController",
+                {"command": "OpenVCPChatBrowser", "url": clean_url},
+                timeout_seconds=45.0,
+                target_device=target_device,
+                lock_key=lock_key,
+            )
+            parsed = unwrap_tool_payload(raw)
+            return parsed if isinstance(parsed, dict) else {"result": format_result_text(parsed)}
+
+        cmd_map = {
+            "capture": "ScreenCapture",
+            "windows": "QueryWindows",
+            "inspect": "InspectUI",
+            "click_at": "ClickAt",
+            "click_text": "ClickText",
+            "type": "TypeText",
+            "scroll": "ScrollAt",
+            "ui_action": "UIAction",
+            "interact": "Interact",
+            "wait_for_text": "WaitForText",
+            "wait_for_element": "WaitForElement",
+        }
+        vcp_cmd = cmd_map.get(act)
+        if not vcp_cmd:
+            raise VcpClientError(f"不支持的桌面动作 action='{act}'。可选：{', '.join([*cmd_map, 'open_browser'])}")
+
+        args: dict[str, Any] = {"command": vcp_cmd}
+        if window_title.strip():
+            args["windowTitle"] = window_title.strip()
+        if process_name.strip():
+            args["processName"] = process_name.strip()
+        if hwnd > 0:
+            args["hwnd"] = int(hwnd)
+
+        if act == "capture":
+            args["format"] = image_format if image_format in {"jpeg", "jpg", "png"} else "jpeg"
+            args["quality"] = max(20, min(100, int(quality or 75)))
+            args["ocr"] = bool(ocr)
+            if save:
+                args["save"] = True
+            if filename.strip():
+                args["filename"] = filename.strip()
+        elif act == "inspect":
+            args["maxDepth"] = max(1, min(12, int(max_depth or 5)))
+            args["maxItems"] = max(10, min(300, int(max_items or 80)))
+            if name.strip():
+                args["name"] = name.strip()
+            if automation_id.strip():
+                args["automationId"] = automation_id.strip()
+            if control_type.strip():
+                args["controlType"] = control_type.strip()
+        elif act == "click_at":
+            args["x"] = x
+            args["y"] = y
+            args["button"] = button if button in {"left", "right", "middle"} else "left"
+            args["clicks"] = max(1, min(3, int(clicks or 1)))
+            if background:
+                args["background"] = True
+            if relative_to_window:
+                args["relativeToWindow"] = True
+            if report_changes:
+                args["reportChanges"] = True
+        elif act == "click_text":
+            if not text.strip():
+                raise VcpClientError("action='click_text' 必须提供 text。")
+            args["text"] = text.strip()
+            args["matchMode"] = match_mode if match_mode in {"fuzzy", "contains", "exact", "startswith"} else "fuzzy"
+            args["index"] = max(1, int(index or 1))
+            args["button"] = button if button in {"left", "right", "middle"} else "left"
+            args["clicks"] = max(1, min(3, int(clicks or 1)))
+            if background:
+                args["background"] = True
+            if report_changes:
+                args["reportChanges"] = True
+        elif act == "type":
+            if not text:
+                raise VcpClientError("action='type' 必须提供 text。")
+            args["text"] = text
+            args["enter"] = bool(enter)
+            if element_id.strip():
+                args["elementId"] = element_id.strip()
+            if report_changes:
+                args["reportChanges"] = True
+        elif act == "scroll":
+            args["direction"] = "up" if str(direction).lower() == "up" else "down"
+            args["amount"] = max(1, min(50, int(amount or 3)))
+            if x or y:
+                args["x"] = x
+                args["y"] = y
+            if report_changes:
+                args["reportChanges"] = True
+        elif act == "ui_action":
+            if not ui_action.strip():
+                raise VcpClientError("action='ui_action' 必须提供 ui_action。")
+            args["action"] = ui_action.strip()
+            if element_id.strip():
+                args["elementId"] = element_id.strip()
+            if name.strip():
+                args["name"] = name.strip()
+            if automation_id.strip():
+                args["automationId"] = automation_id.strip()
+            if control_type.strip():
+                args["controlType"] = control_type.strip()
+            if text:
+                args["text"] = text
+            if report_changes:
+                args["reportChanges"] = True
+        elif act == "interact":
+            if description.strip():
+                args["description"] = description.strip()
+            if text:
+                args["text"] = text
+            if name.strip():
+                args["name"] = name.strip()
+            if automation_id.strip():
+                args["automationId"] = automation_id.strip()
+            if control_type.strip():
+                args["controlType"] = control_type.strip()
+            if verify_text.strip():
+                args["verifyText"] = verify_text.strip()
+            if report_changes:
+                args["reportChanges"] = True
+        elif act == "wait_for_text":
+            if not text.strip():
+                raise VcpClientError("action='wait_for_text' 必须提供 text。")
+            args["text"] = text.strip()
+            args["timeoutMs"] = max(500, min(60000, int(timeout_ms or 5000)))
+        elif act == "wait_for_element":
+            if not (name.strip() or automation_id.strip() or control_type.strip()):
+                raise VcpClientError("action='wait_for_element' 至少提供 name/automation_id/control_type 之一。")
+            if name.strip():
+                args["name"] = name.strip()
+            if automation_id.strip():
+                args["automationId"] = automation_id.strip()
+            if control_type.strip():
+                args["controlType"] = control_type.strip()
+            args["timeoutMs"] = max(500, min(60000, int(timeout_ms or 5000)))
+
+        idempotent = act in {"capture", "windows", "inspect", "wait_for_text", "wait_for_element"}
+        raw = await self.call_human_tool(
+            "ScreenPilot",
+            args,
+            timeout_seconds=60.0,
+            retry_on_read_error=idempotent,
+            target_device=target_device,
+            lock_key=lock_key,
+        )
+        parsed = unwrap_tool_payload(raw)
+        if not isinstance(parsed, dict):
+            return {"result": format_result_text(parsed)}
+        # 防止超大 base64 截图（包括扁平字段与 MCP content[].image 块）直接撑爆网页/手机端 Gemini MCP 响应
+        def _guard_large_images(node: Any, depth: int = 0) -> Any:
+            if depth >= 4:
+                return node
+            if isinstance(node, list):
+                return [_guard_large_images(item, depth + 1) for item in node]
+            if not isinstance(node, dict):
+                return node
+            out: dict[str, Any] = {}
+            is_img_block = str(node.get("type") or "").lower() == "image"
+            for k, v in node.items():
+                kl = str(k).lower()
+                if (
+                    (kl in {"image", "imagedata", "screenshotbase64", "base64"} or (is_img_block and kl == "data"))
+                    and isinstance(v, str)
+                    and len(v) > 24_000
+                ):
+                    approx_kb = max(1, (len(v) * 3) // 4 // 1024)
+                    out[k] = f"[base64 image omitted · 约 {approx_kb} KB；如需在目标机查看请传 save=True 或启用 ocr=True]"
+                    out["imageOmittedSizeBytes"] = (len(v) * 3) // 4
+                else:
+                    out[k] = _guard_large_images(v, depth + 1)
+            return out
+
+        return _guard_large_images(parsed)

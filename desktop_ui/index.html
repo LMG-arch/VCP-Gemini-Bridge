@@ -132,6 +132,9 @@
               <span class="tile-state">检测中</span>
             </div>
           </div>
+          <div class="metrics-strip mono" id="ov-metrics-strip">
+            <span>连接统计：加载中…</span>
+          </div>
         </article>
 
         <article class="card">
@@ -147,7 +150,7 @@
             </div>
           </div>
           <p class="hint">
-            打开 <strong>gemini.google.com</strong> →「已连接的应用 / 连接器」→「添加自定义应用」，粘贴复制好的完整地址即可使用全部 22 个 VCP 工具（含 5 个 Godot 远程控制工具）。为防泄露，界面仅展示脱敏预览。
+            打开 <strong>gemini.google.com</strong> →「已连接的应用 / 连接器」→「添加自定义应用」，粘贴复制好的完整地址即可使用全部 26 个 VCP 工具（含 4 个计算机控制工具与 5 个 Godot 远程控制工具）。为防泄露，界面仅展示脱敏预览。
           </p>
         </article>
       </section>
@@ -179,11 +182,30 @@
           </div>
 
           <div class="form-section">
-            <h3>链接增强与自启守护</h3>
+            <h3>链接稳定性、重试与日志详细程度</h3>
             <div class="form-grid">
               <label class="check-row"><input id="cfg-auto-start" type="checkbox" checked> 控制中心启动时自动拉起 VCP MCP 与 Funnel</label>
               <label class="check-row"><input id="cfg-auto-keepalive" type="checkbox" checked> 开启后台守护保活（意外断开时自动重连）</label>
               <label class="check-row"><input id="cfg-win-startup" type="checkbox"> Windows 开机静默自启（登录系统即后台接通，无需手点）</label>
+              <label class="field">
+                <span>日志详细程度 (logLevel)</span>
+                <select id="cfg-log-level" class="input">
+                  <option value="minimal">minimal（仅告警与错误，低体积）</option>
+                  <option value="standard">standard（常规调用摘要与截断载荷）</option>
+                  <option value="verbose" selected>verbose（推荐：含追踪号、重试轨迹、分段耗时）</option>
+                  <option value="debug">debug（最详尽：保留大载荷与调试事件）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>幂等请求自动重试次数 (httpRetryCount)</span>
+                <input id="cfg-http-retry" type="number" min="0" max="5" value="2" class="input mono">
+                <small>仅对只读/幂等及连接尚未建立的瞬断执行指数退避重试。</small>
+              </label>
+              <label class="field">
+                <span>HTTP 连接超时秒数 (httpConnectTimeout)</span>
+                <input id="cfg-http-connect-timeout" type="number" min="1" max="30" step="0.5" value="5" class="input mono">
+                <small>与读取超时分离，后端不可达时更快触发降级或报错。</small>
+              </label>
             </div>
           </div>
 
@@ -467,6 +489,7 @@
           <div class="btn-row">
             <label class="check-row"><input id="log-auto-refresh" type="checkbox" checked> 每 5 秒自动刷新</label>
             <button id="btn-refresh-logs" class="btn btn-secondary" type="button">刷新</button>
+            <button id="btn-export-logs" class="btn btn-secondary" type="button">导出 JSONL</button>
             <button id="btn-copy-logs" class="btn btn-secondary" type="button">复制列表</button>
             <button id="btn-clear-logs" class="btn btn-danger-outline" type="button">清空本地日志</button>
           </div>
@@ -476,12 +499,21 @@
           <div class="log-toolbar">
             <div class="source-tabs" id="log-source-tabs">
               <button type="button" class="source-tab is-active" data-source="all">全部 <span class="tab-cnt" id="cnt-all">0</span></button>
-              <button type="button" class="source-tab" data-source="tcr">VCP 全量审计 (TCR) <span class="tab-cnt" id="cnt-tcr">0</span></button>
               <button type="button" class="source-tab" data-source="mcp">Gemini MCP 调用 <span class="tab-cnt" id="cnt-mcp">0</span></button>
+              <button type="button" class="source-tab" data-source="event">运行事件 <span class="tab-cnt" id="cnt-event">0</span></button>
+              <button type="button" class="source-tab" data-source="tcr">VCP 全量审计 (TCR) <span class="tab-cnt" id="cnt-tcr">0</span></button>
               <button type="button" class="source-tab" data-source="console">控制台与进程 <span class="tab-cnt" id="cnt-console">0</span></button>
             </div>
             <div class="log-filters">
-              <input id="log-search" type="search" class="input input-sm" placeholder="筛选工具名 / tcr-ID / 调用者 / 关键字…">
+              <input id="log-search" type="search" class="input input-sm" placeholder="筛选工具名 / traceId / 设备 / tcr-ID / 关键字…">
+              <select id="log-level" class="input select-sm">
+                <option value="all">全部级别</option>
+                <option value="debug">Debug</option>
+                <option value="info">Info</option>
+                <option value="success">Success</option>
+                <option value="warn">Warn</option>
+                <option value="error">Error</option>
+              </select>
               <select id="log-status" class="input select-sm">
                 <option value="all">全部状态</option>
                 <option value="success">仅成功</option>

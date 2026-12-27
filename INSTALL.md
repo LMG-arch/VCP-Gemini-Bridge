@@ -81,7 +81,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -SkipTests
 - 默认监听 `http://127.0.0.1:18771`，点击右上角 **「⚡ 一键接通全部」**，即可自动拉起 `8770` MCP 服务并挂载 Tailscale Funnel 的 `/vcp` 子路径（不干扰根路径 `/` 的其他服务）。
 - 可在「连接与配置」中勾选：
   - **启动时自动拉起 VCP MCP 与 Funnel**
-  - **后台守护保活**（每 12 秒巡检，掉线自动重连）
+  - **后台守护保活**（指数退避 12s→60s，低频 Tailscale 巡检，掉线自动重连）
+  - **日志详细程度与重试参数**（`logLevel`: `minimal/standard/verbose/debug`、`httpRetryCount`、`httpConnectTimeout`）
   - **Windows 开机静默自启**（写入 `HKCU\...\Run`，免管理员权限）
 
 ### 方式 B：浏览器扩展（支持网页端自动点「允许一次」）
@@ -101,7 +102,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -SkipTests
 1. 在桌面控制中心点击 **「复制 Gemini 连接地址」**（格式为 `https://<你的Tailscale域名>/vcp/mcp/<64位随机密钥>`）。
 2. 打开 <https://gemini.google.com/> → **已连接的应用 / 连接器** → **添加自定义应用**。
 3. 填写名称（如 `VCP`），粘贴刚才复制的完整 URL 并保存。
-4. 在新对话中输入 `@VCP` 选中该应用即可开始调用全部 22 个工具。
+4. 在新对话中输入 `@VCP` 选中该应用即可开始调用全部 26 个工具（含 4 个计算机控制一等工具与 5 个 Godot 远程控制工具）。
 5. **轮换密钥**：如果担心 URL 泄露，可在桌面控制中心点击 **「轮换访问密钥」**（或停止服务后删除 `%LOCALAPPDATA%\VCPGeminiBridge\endpoint.key` 再重启），随后在 Gemini 端更新地址即可。
 
 ---
@@ -118,7 +119,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -SkipTests
    - 查看在线设备：`vcp_list_devices`
    - 锁定当前对话：`vcp_lock_device(device="home-pc", action="lock")`
    - 解锁：`vcp_lock_device(action="unlock")`
-   - 锁定后，记忆/日记/OneRing 依然走主服务器，而电脑本地工具（`FileOperator`、`PowerShellExecutor`、`Godot` 等）会自动严格定向至目标电脑；若目标电脑离线会直接报错拦截，**不会偷偷切去别的电脑**。
+   - 锁定后，记忆/日记/OneRing 依然走主服务器，而电脑控制一等工具（`vcp_computer_exec`、`vcp_computer_file`、`vcp_computer_search`、`vcp_computer_desktop`）及 `Godot` 等会自动严格定向至目标电脑（传 `target_device="server"` 可直达主服务器后端）；若目标电脑离线会直接报错拦截，**不会偷偷切去别的电脑**。
 
 ---
 

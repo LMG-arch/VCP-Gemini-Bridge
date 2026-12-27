@@ -42,16 +42,17 @@ async function api(path, options = {}) {
   return data;
 }
 
-function setTile(id, okVal) {
+function setTile(id, okVal, latencyMs) {
   const tile = byId(id);
   if (!tile) return;
   const stateEl = tile.querySelector(".tile-state");
+  const msText = typeof latencyMs === "number" ? ` · ${latencyMs} ms` : "";
   if (okVal === true) {
     tile.dataset.ok = "true";
-    stateEl.textContent = "已连通";
+    stateEl.textContent = `已连通${msText}`;
   } else if (okVal === false) {
     tile.dataset.ok = "false";
-    stateEl.textContent = "未连通";
+    stateEl.textContent = `未连通${msText}`;
   } else {
     tile.dataset.ok = "unknown";
     stateEl.textContent = "未检测";
@@ -107,10 +108,28 @@ function renderState(state) {
   byId("btn-funnel-on").disabled = !svc.running || ts.funnel === "on" || !ts.hostname;
   byId("btn-funnel-off").disabled = ts.funnel !== "on";
 
-  setTile("tile-memory", health.memoryApi);
-  setTile("tile-humantool", health.humanTool);
-  setTile("tile-bridge", health.antigravityBridge);
-  setTile("tile-pf", health.projectForge);
+  const lat = vcp.latencies || {};
+  setTile("tile-memory", health.memoryApi, lat.memoryApiMs);
+  setTile("tile-humantool", health.humanTool, lat.humanToolMs);
+  setTile("tile-bridge", health.antigravityBridge, lat.antigravityBridgeMs);
+  setTile("tile-pf", health.projectForge, lat.projectForgeMs);
+
+  const metricsBox = byId("ov-metrics-strip");
+  if (metricsBox) {
+    const m = vcp.metrics || {};
+    const wd = state.watchdog || {};
+    const parts = [
+      `请求 ${m.totalRequests ?? 0}`,
+      `成功率 ${m.successRate ?? 100}%`,
+      `均耗时 ${m.avgMs ?? 0}ms`,
+      `P95 ${m.p95Ms ?? 0}ms`,
+      `重试 ${m.retryCount ?? 0}`,
+      `日志 ${cfg.logLevel || "verbose"}`,
+    ];
+    if (wd.lastRecoveryAt) parts.push(`最近恢复 ${wd.lastRecoveryAt}`);
+    if ((wd.consecutiveFailures || 0) > 0) parts.push(`守护退避 ${wd.backoffSeconds || 0}s`);
+    metricsBox.textContent = parts.join("  |  ");
+  }
 
   if (typeof vcp.agentCount === "number") {
     byId("ov-scale").textContent = `当前默认角色：${vcp.activeAgent || "无"} · ${vcp.agentCount} 位角色 · ${vcp.callablePluginCount ?? 0}/${vcp.pluginCount ?? 0} 个可调用工具`;
@@ -126,6 +145,9 @@ function renderState(state) {
   byId("cfg-auto-start").checked = cfg.autoStartService !== false;
   byId("cfg-auto-keepalive").checked = cfg.autoKeepAlive !== false;
   byId("cfg-win-startup").checked = cfg.windowsStartup === true;
+  if (byId("cfg-log-level")) byId("cfg-log-level").value = cfg.logLevel || "verbose";
+  if (byId("cfg-http-retry")) byId("cfg-http-retry").value = String(cfg.httpRetryCount ?? 2);
+  if (byId("cfg-http-connect-timeout")) byId("cfg-http-connect-timeout").value = String(cfg.httpConnectTimeout ?? 5);
   byId("cfg-vcp-url").value = cfg.vcpUrl || "";
   byId("cfg-ht-url").value = cfg.humanToolUrl || "";
   byId("cfg-user").value = cfg.defaultUserName || "";
@@ -188,6 +210,9 @@ function readConfigPayload() {
     autoStartService: Boolean(byId("cfg-auto-start")?.checked),
     autoKeepAlive: Boolean(byId("cfg-auto-keepalive")?.checked),
     windowsStartup: Boolean(byId("cfg-win-startup")?.checked),
+    logLevel: byId("cfg-log-level")?.value || "verbose",
+    httpRetryCount: Number(byId("cfg-http-retry")?.value ?? 2),
+    httpConnectTimeout: Number(byId("cfg-http-connect-timeout")?.value ?? 5),
     vcpUrl: byId("cfg-vcp-url").value.trim(),
     humanToolUrl: byId("cfg-ht-url").value.trim(),
     defaultUserName: byId("cfg-user").value.trim(),
@@ -374,17 +399,30 @@ function formatJsonBlock(val) {
   }
 }
 
+function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(2)} MB`;
+}
+
 function renderCallLogItem(row, index) {
   const rowKey = row.id || `row-${index}`;
   const hasDetail = row.arguments !== null && row.arguments !== undefined
     || row.result !== null && row.result !== undefined
     || Boolean(row.error)
-    || Boolean(row.recordId);
+    || Boolean(row.recordId)
+    || Boolean(row.traceId)
+    || Boolean(row.attempts?.length)
+    || Boolean(row.phaseTimings);
   const isExpanded = expandedLogIds.has(rowKey);
   const durText = typeof row.durationMs === "number" ? `${row.durationMs} ms` : "—";
   const statusLabel = row.status === "success" ? "成功" : (row.status === "failure" ? "失败" : (row.status === "running" ? "运行中" : row.level));
   const summaryParts = [];
   if (row.caller && row.source !== "console") summaryParts.push(`[${row.caller}]`);
+  if (row.targetDevice) summaryParts.push(`@${row.targetDevice}`);
+  if (row.retryCount > 0) summaryParts.push(`重试${row.retryCount}`);
   if (row.summary) summaryParts.push(row.summary);
   if (row.recordId && !String(row.summary || "").includes(row.recordId)) summaryParts.push(row.recordId);
 
@@ -394,23 +432,39 @@ function renderCallLogItem(row, index) {
     const argsText = isLazyLoading ? "正在从 VCP 审计库按需加载完整参数…" : formatJsonBlock(row.arguments);
     const resultText = isLazyLoading
       ? "正在按需加载完整返回值…"
-      : (row.error ? `错误：${row.error}\n${formatJsonBlock(row.result)}` : formatJsonBlock(row.result));
+      : (row.error ? `错误${row.errorType ? `(${row.errorType})` : ""}：${row.error}\n${formatJsonBlock(row.result)}` : formatJsonBlock(row.result));
+    const metaTags = [];
+    if (row.traceId) metaTags.push(`追踪：${row.traceId}`);
+    if (row.caller) metaTags.push(`调用方：${row.caller}`);
+    if (row.targetDevice) metaTags.push(`设备：${row.targetDevice}${row.deviceSource ? ` (${row.deviceSource})` : ""}`);
+    if (row.transport) metaTags.push(`通道：${row.transport}`);
+    if (row.retryCount > 0) metaTags.push(`重试：${row.retryCount} 次`);
+    if (row.argSizeBytes) metaTags.push(`入参：${formatBytes(row.argSizeBytes)}`);
+    if (row.resultSizeBytes) metaTags.push(`返回：${formatBytes(row.resultSizeBytes)}`);
+    if (row.recordId) metaTags.push(`TCR：${row.recordId}`);
+    if (row.phaseTimings && Object.keys(row.phaseTimings).length) {
+      metaTags.push(`分段：${Object.entries(row.phaseTimings).map(([k, v]) => `${k}=${v}ms`).join(", ")}`);
+    }
+    const attemptsHtml = Array.isArray(row.attempts) && row.attempts.length
+      ? `<div class="log-detail-box log-attempts-box"><h5>下游请求轨迹 (${row.attempts.length})</h5><pre class="mono">${escapeHtml(formatJsonBlock(row.attempts))}</pre></div>`
+      : "";
     detailHtml = `
       <div class="log-detail">
         <div class="log-detail-meta">
-          <span class="mono">调用方：${escapeHtml(row.caller || "—")}${row.recordId ? ` · 记录号：${escapeHtml(row.recordId)}` : ""}</span>
+          <span class="mono">${escapeHtml(metaTags.join(" · ") || "—")}</span>
           <button type="button" class="btn btn-secondary btn-sm btn-copy-one" data-idx="${index}">复制本条 JSON</button>
         </div>
         <div class="log-detail-grid">
           <div class="log-detail-box">
-            <h5>入参 (arguments)</h5>
+            <h5>入参 / 事件详情</h5>
             <pre class="mono">${escapeHtml(argsText || "(无)")}</pre>
           </div>
           <div class="log-detail-box">
-            <h5>返回值 / 错误 (result)</h5>
+            <h5>返回值 / 错误</h5>
             <pre class="mono">${escapeHtml(resultText || "(无)")}</pre>
           </div>
         </div>
+        ${attemptsHtml}
       </div>
     `;
   }
@@ -434,21 +488,24 @@ async function refreshLogs(silent = true) {
   try {
     const search = encodeURIComponent(byId("log-search")?.value.trim() || "");
     const status = encodeURIComponent(byId("log-status")?.value || "all");
+    const level = encodeURIComponent(byId("log-level")?.value || "all");
     const limit = encodeURIComponent(byId("log-limit")?.value || "100");
     const src = activeLogSource || "all";
-    const data = await api(`/api/call-logs?source=${encodeURIComponent(src)}&status=${status}&search=${search}&limit=${limit}`);
+    const data = await api(`/api/call-logs?source=${encodeURIComponent(src)}&status=${status}&level=${level}&search=${search}&limit=${limit}`);
 
     const counts = data.counts || {};
     if (src === "all" || src === "tcr") {
       lastKnownTcrTotal = Number(counts.tcrTotal || counts.tcr || 0);
     }
     const mcpCnt = Number(counts.mcp || 0);
+    const evtCnt = Number(counts.event || 0);
     const conCnt = Number(counts.console || 0);
-    const allTotal = mcpCnt + conCnt + lastKnownTcrTotal;
+    const allTotal = mcpCnt + evtCnt + conCnt + lastKnownTcrTotal;
     byId("nav-log-count").textContent = String(allTotal);
     if (byId("cnt-all")) byId("cnt-all").textContent = String(allTotal);
     if (byId("cnt-tcr")) byId("cnt-tcr").textContent = String(lastKnownTcrTotal);
     if (byId("cnt-mcp")) byId("cnt-mcp").textContent = String(mcpCnt);
+    if (byId("cnt-event")) byId("cnt-event").textContent = String(evtCnt);
     if (byId("cnt-console")) byId("cnt-console").textContent = String(conCnt);
 
     const hintEl = byId("log-tcr-hint");
@@ -701,7 +758,32 @@ byId("log-search").addEventListener("input", () => {
   logSearchTimer = setTimeout(() => refreshLogs(false), 220);
 });
 byId("log-status").addEventListener("change", () => refreshLogs(false));
+byId("log-level")?.addEventListener("change", () => refreshLogs(false));
 byId("log-limit").addEventListener("change", () => refreshLogs(false));
+byId("btn-export-logs")?.addEventListener("click", async () => {
+  try {
+    const search = encodeURIComponent(byId("log-search")?.value.trim() || "");
+    const status = encodeURIComponent(byId("log-status")?.value || "all");
+    const level = encodeURIComponent(byId("log-level")?.value || "all");
+    const src = encodeURIComponent(activeLogSource || "all");
+    const res = await fetch(`/api/logs/export?source=${src}&status=${status}&level=${level}&search=${search}`, {
+      headers: { "X-Desktop-Token": DESKTOP_TOKEN },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `vcp-gemini-bridge-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.jsonl`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast("已导出过滤后的脱敏 JSONL 日志。", "success");
+  } catch (err) {
+    toast(`导出失败：${err.message}`, "error");
+  }
+});
 
 byId("log-list").addEventListener("click", async (event) => {
   const copyBtn = event.target.closest(".btn-copy-one");

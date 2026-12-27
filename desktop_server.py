@@ -31,6 +31,13 @@ from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, R
 from starlette.routing import Route
 
 import server as mcp_server
+from bridge_logging import (
+    CALL_LOG_FILE_NAME,
+    EVENT_LOG_FILE_NAME,
+    append_bridge_event,
+    count_jsonl_lines,
+    read_jsonl_tail,
+)
 from godot_bridge import GodotBridge
 from vcp_client import VcpBridgeClient, VcpClientError
 from vcp_config import (
@@ -86,15 +93,11 @@ def _format_display_time(raw: str | None, fallback: str = "") -> str:
 
 
 def _count_mcp_call_logs(state_dir: Path) -> int:
-    """快速统计本地 MCP 调用日志条数（不反序列化 JSON，保持低开销字节扫描）。"""
-    log_path = state_dir / mcp_server.CALL_LOG_FILE_NAME
-    try:
-        if not log_path.is_file() or log_path.is_symlink():
-            return 0
-        with log_path.open("rb") as fh:
-            return sum(chunk.count(b"\n") for chunk in iter(lambda: fh.read(65536), b""))
-    except OSError:
-        return 0
+    """快速统计本地 MCP 调用日志与运行事件条数（字节扫描低开销）。"""
+    return (
+        count_jsonl_lines(state_dir / CALL_LOG_FILE_NAME)
+        + count_jsonl_lines(state_dir / EVENT_LOG_FILE_NAME)
+    )
 
 
 def get_windows_startup_command() -> str:
@@ -136,26 +139,13 @@ def set_windows_startup(enabled: bool) -> bool:
 
 
 def _read_mcp_call_logs(state_dir: Path, *, max_read: int = 400) -> list[dict[str, Any]]:
-    """读取 server.py 写入的脱敏 Gemini MCP 调用审计记录（最新在后，内部再按时间戳统一排序）。"""
-    log_path = state_dir / mcp_server.CALL_LOG_FILE_NAME
-    try:
-        if not log_path.is_file() or log_path.is_symlink():
-            return []
-        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-max_read:]
-    except OSError:
-        return []
-    entries: list[dict[str, Any]] = []
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            item = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(item, dict):
-            entries.append(item)
-    return entries
+    """读取 server.py 写入的脱敏 Gemini MCP 调用审计记录。"""
+    return read_jsonl_tail(state_dir / CALL_LOG_FILE_NAME, max_read=max_read)
+
+
+def _read_bridge_events(state_dir: Path, *, max_read: int = 400) -> list[dict[str, Any]]:
+    """读取持久化结构化运行事件日志（bridge-events.jsonl）。"""
+    return read_jsonl_tail(state_dir / EVENT_LOG_FILE_NAME, max_read=max_read)
 
 
 def _normalize_tcr_record(rec: dict[str, Any], *, detail_loaded: bool = False) -> dict[str, Any]:
@@ -322,19 +312,41 @@ class DesktopBridgeManager:
         self._manual_stopped = False
         self._manual_funnel_off = False
         self._ensure_lock: asyncio.Lock | None = None
-        self._logs: deque[dict[str, Any]] = deque(maxlen=300)
+        self._watchdog_state: dict[str, Any] = {
+            "consecutiveFailures": 0,
+            "lastCheckAt": "",
+            "lastRecoveryAt": "",
+            "lastError": "",
+            "backoffSeconds": 0,
+        }
+        self._log_level: str = str(load_local_bridge_config(self.state_dir).get("logLevel") or "verbose")
+        self._logs: deque[dict[str, Any]] = deque(maxlen=400)
         self.log("info", "桌面控制设置中心已就绪。")
 
-    def log(self, level: str, message: str) -> None:
+    def log(self, level: str, message: str, *, module: str = "console", detail: dict[str, Any] | None = None) -> None:
         now_dt = _now_dt()
+        clean_msg = str(message).strip()
         with self._lock:
             self._logs.append({
                 "id": f"con-{int(now_dt.timestamp() * 1000)}-{len(self._logs)}",
                 "ts": now_dt.isoformat(timespec="milliseconds"),
                 "time": now_dt.strftime("%H:%M:%S"),
                 "level": level,
-                "message": str(message).strip(),
+                "message": clean_msg,
             })
+        # 将关键事件同步持久化到 bridge-events.jsonl，重启控制中心后仍可溯源（读取内存缓存级别，避免频繁读盘）
+        if level in {"warn", "error", "success"} or module != "console":
+            try:
+                append_bridge_event(
+                    self.state_dir,
+                    level=level,
+                    module=module,
+                    message=clean_msg,
+                    detail=detail,
+                    configured_level=self._log_level,
+                )
+            except Exception:
+                pass
 
     def get_logs(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -354,43 +366,49 @@ class DesktopBridgeManager:
                     "message": "控制台日志已清空。",
                 })
         if clean_scope in {"mcp", "all_local"}:
-            log_path = self.state_dir / mcp_server.CALL_LOG_FILE_NAME
-            try:
-                if log_path.exists() and not log_path.is_symlink():
-                    log_path.unlink()
-            except OSError:
-                pass
+            for fname in (CALL_LOG_FILE_NAME, EVENT_LOG_FILE_NAME):
+                log_path = self.state_dir / fname
+                try:
+                    if log_path.exists() and not log_path.is_symlink():
+                        log_path.unlink()
+                except OSError:
+                    pass
 
     async def get_all_call_logs(
         self,
         *,
         source: str = "all",
         status: str = "all",
+        level: str = "all",
         search: str = "",
         limit: int = 100,
         include_tcr: bool = True,
     ) -> dict[str, Any]:
-        """聚合 Gemini MCP 调用明细、VCPToolBox 全量 TCR 审计与控制台/进程输出。"""
+        """聚合 Gemini MCP 调用明细、结构化运行事件、VCPToolBox 全量 TCR 审计与控制台输出。"""
         norm_source = str(source or "all").strip().lower()
-        if norm_source not in {"all", "mcp", "tcr", "console"}:
+        if norm_source not in {"all", "mcp", "event", "tcr", "console"}:
             norm_source = "all"
         norm_status = str(status or "all").strip().lower()
         if norm_status not in {"all", "success", "failure", "running"}:
             norm_status = "all"
-        clean_limit = max(10, min(200, int(limit or 100)))
+        norm_level = str(level or "all").strip().lower()
+        if norm_level not in {"all", "debug", "info", "success", "warn", "error"}:
+            norm_level = "all"
+        clean_limit = max(10, min(400, int(limit or 100)))
         clean_search = str(search or "").strip()
 
         entries: list[dict[str, Any]] = []
-        counts = {"mcp": 0, "tcr": 0, "console": 0}
+        counts = {"mcp": 0, "event": 0, "tcr": 0, "console": 0}
         tcr_total = 0
         tcr_error = ""
 
-        # 1. 本地 Gemini MCP 调用明细
-        mcp_items = _read_mcp_call_logs(self.state_dir, max_read=400)
+        # 1. 本地 Gemini MCP 调用明细（含 traceId/目标设备/通道/重试/分段耗时）
+        mcp_items = _read_mcp_call_logs(self.state_dir, max_read=500)
         for item in mcp_items:
             ts_str = str(item.get("ts") or "")
             normalized = {
                 "id": str(item.get("id") or ""),
+                "traceId": str(item.get("traceId") or ""),
                 "ts": ts_str,
                 "time": _format_display_time(ts_str, str(item.get("time") or "")),
                 "source": "mcp",
@@ -400,15 +418,52 @@ class DesktopBridgeManager:
                 "toolName": str(item.get("toolName") or item.get("rawTool") or "mcp_tool"),
                 "caller": str(item.get("caller") or "GeminiWeb"),
                 "durationMs": item.get("durationMs"),
+                "targetDevice": str(item.get("targetDevice") or ""),
+                "deviceSource": str(item.get("deviceSource") or ""),
+                "transport": str(item.get("transport") or ""),
+                "retryCount": int(item.get("retryCount") or 0),
+                "argSizeBytes": item.get("argSizeBytes"),
+                "resultSizeBytes": item.get("resultSizeBytes"),
+                "phaseTimings": item.get("phaseTimings"),
+                "attempts": item.get("attempts"),
                 "recordId": str(item.get("recordId") or ""),
                 "summary": str(item.get("summary") or ""),
                 "arguments": item.get("arguments"),
                 "result": item.get("result"),
                 "error": item.get("error"),
+                "errorType": item.get("errorType"),
             }
             counts["mcp"] += 1
             if norm_source in {"all", "mcp"}:
                 entries.append(normalized)
+
+        # 1.5 持久化结构化运行事件（HTTP 重试、连接重置、守护重连、Tailscale 等）
+        evt_items = _read_bridge_events(self.state_dir, max_read=500)
+        for item in evt_items:
+            ts_str = str(item.get("ts") or "")
+            mod = str(item.get("module") or "bridge")
+            lvl = str(item.get("level") or "info").lower()
+            normalized_evt = {
+                "id": str(item.get("id") or ""),
+                "traceId": str(item.get("traceId") or ""),
+                "ts": ts_str,
+                "time": _format_display_time(ts_str, str(item.get("time") or "")),
+                "source": "event",
+                "sourceLabel": f"事件·{mod}",
+                "level": lvl,
+                "status": str(item.get("status") or ("failure" if lvl == "error" else ("success" if lvl == "success" else "info"))),
+                "toolName": f"[{mod}]",
+                "caller": "BridgeRuntime",
+                "durationMs": None,
+                "recordId": "",
+                "summary": str(item.get("summary") or ""),
+                "arguments": item.get("detail"),
+                "result": None,
+                "error": str(item.get("summary") or "") if lvl == "error" else None,
+            }
+            counts["event"] += 1
+            if norm_source in {"all", "event"}:
+                entries.append(normalized_evt)
 
         # 2. VCPToolBox 全量 TCR 调用实况
         if include_tcr and norm_source in {"all", "tcr"}:
@@ -444,6 +499,7 @@ class DesktopBridgeManager:
             if norm_source in {"all", "console"}:
                 entries.append({
                     "id": str(row.get("id") or ""),
+                    "traceId": "",
                     "ts": ts_str,
                     "time": _format_display_time(ts_str, str(row.get("time") or "")),
                     "source": "console",
@@ -460,16 +516,21 @@ class DesktopBridgeManager:
                     "error": msg if lvl == "error" else None,
                 })
 
-        # 按 status / search 统一过滤并按时间戳倒序排列
+        # 按 status / level / search 统一过滤并按时间戳倒序排列
         kw = clean_search.lower()
         filtered: list[dict[str, Any]] = []
         for entry in entries:
             if norm_status != "all" and entry["status"] != norm_status:
                 continue
+            if norm_level != "all" and str(entry.get("level") or "").lower() != norm_level:
+                continue
             if kw:
                 hay = " ".join([
                     str(entry.get("toolName") or ""),
                     str(entry.get("caller") or ""),
+                    str(entry.get("traceId") or ""),
+                    str(entry.get("targetDevice") or ""),
+                    str(entry.get("transport") or ""),
                     str(entry.get("recordId") or ""),
                     str(entry.get("summary") or ""),
                     str(entry.get("error") or ""),
@@ -482,9 +543,9 @@ class DesktopBridgeManager:
         total_matched = len(filtered)
         page_items = filtered[:clean_limit]
         if norm_source == "all" and not clean_search and total_matched > clean_limit:
-            has_local = any(item["source"] in {"mcp", "console"} for item in page_items)
+            has_local = any(item["source"] in {"mcp", "event", "console"} for item in page_items)
             if not has_local:
-                local_head = [item for item in filtered if item["source"] in {"mcp", "console"}][:15]
+                local_head = [item for item in filtered if item["source"] in {"mcp", "event", "console"}][:20]
                 tcr_keep = max(0, clean_limit - len(local_head))
                 tcr_head = [item for item in filtered if item["source"] == "tcr"][:tcr_keep]
                 page_items = sorted([*local_head, *tcr_head], key=lambda item: _parse_ts(item.get("ts")), reverse=True)
@@ -496,6 +557,7 @@ class DesktopBridgeManager:
             "counts": {
                 "total": total_matched,
                 "mcp": counts["mcp"],
+                "event": counts["event"],
                 "tcr": counts["tcr"],
                 "tcrTotal": tcr_total,
                 "console": counts["console"],
@@ -695,6 +757,7 @@ class DesktopBridgeManager:
             },
             "tailscale": ts,
             "vcp": vcp_info,
+            "watchdog": dict(self._watchdog_state),
             "config": cfg,
             "logsCount": len(self._logs) + await run_in_threadpool(_count_mcp_call_logs, self.state_dir),
         }
@@ -867,16 +930,23 @@ class DesktopBridgeManager:
             return await self.get_full_state(force_ts=True)
 
     async def watchdog_loop(self, interval: float = 12.0) -> None:
-        """后台链路守护协程：检测服务或 Funnel 意外掉线时自动修复重连。"""
+        """后台链路守护协程：检测服务或 Funnel 掉线时自动修复，内置指数退避与低频 Tailscale 巡检。"""
+        base_interval = max(5.0, float(interval))
+        ts_tick = 0
         try:
             cfg = self._current_config()
             if cfg.get("autoStartService", True):
                 try:
                     await self.ensure_bridge_online(source_tag="启动自连")
                 except (ConfigError, OSError) as exc:
-                    self.log("warn", f"[启动自连] 自动接通未完成：{exc}")
+                    self._watchdog_state["lastError"] = str(exc)
+                    self.log("warn", f"[启动自连] 自动接通未完成：{exc}", module="watchdog")
             while True:
-                await asyncio.sleep(interval)
+                fails = int(self._watchdog_state.get("consecutiveFailures") or 0)
+                sleep_sec = min(60.0, base_interval * (2 ** min(fails, 3))) if fails > 0 else base_interval
+                self._watchdog_state["backoffSeconds"] = int(sleep_sec)
+                await asyncio.sleep(sleep_sec)
+                self._watchdog_state["lastCheckAt"] = _now_dt().strftime("%H:%M:%S")
                 cfg = self._current_config()
                 if not cfg.get("autoKeepAlive", True) or self._manual_stopped:
                     continue
@@ -886,17 +956,33 @@ class DesktopBridgeManager:
                 if not running:
                     try:
                         await self.ensure_bridge_online(source_tag="守护重连")
+                        self._watchdog_state["consecutiveFailures"] = 0
+                        self._watchdog_state["lastError"] = ""
+                        self._watchdog_state["lastRecoveryAt"] = _now_dt().strftime("%m-%d %H:%M:%S")
+                        self.log("success", "[守护重连] MCP 服务已恢复在线。", module="watchdog")
                     except (ConfigError, OSError) as exc:
-                        self.log("warn", f"[守护重连] 服务重连失败：{exc}")
+                        self._watchdog_state["consecutiveFailures"] = fails + 1
+                        self._watchdog_state["lastError"] = str(exc)
+                        self.log("warn", f"[守护重连] 服务重连失败（第 {fails + 1} 次）：{exc}", module="watchdog")
                     continue
-                if not self._manual_funnel_off:
+                if fails > 0:
+                    self._watchdog_state["consecutiveFailures"] = 0
+                    self._watchdog_state["lastError"] = ""
+                    self._watchdog_state["lastRecoveryAt"] = _now_dt().strftime("%m-%d %H:%M:%S")
+
+                # 降低 tailscale.exe 子进程调用频率：每 3 轮巡检一次（约 36s）
+                ts_tick += 1
+                if not self._manual_funnel_off and ts_tick % 3 == 0:
                     ts_info = await run_in_threadpool(self.inspect_tailscale, port, mount_path, force=True)
                     if ts_info.get("hostname") and ts_info.get("funnel") == "off":
                         try:
                             await self.set_funnel(True)
-                            self.log("success", f"[守护重连] 已自动恢复 Tailscale Funnel（{mount_path or '/'}）。")
+                            self._watchdog_state["lastRecoveryAt"] = _now_dt().strftime("%m-%d %H:%M:%S")
+                            self.log("success", f"[守护重连] 已自动恢复 Tailscale Funnel（{mount_path or '/'}）。", module="watchdog")
                         except (ConfigError, OSError) as exc:
-                            self.log("warn", f"[守护重连] Funnel 恢复失败：{exc}")
+                            self._watchdog_state["consecutiveFailures"] = fails + 1
+                            self._watchdog_state["lastError"] = str(exc)
+                            self.log("warn", f"[守护重连] Funnel 恢复失败：{exc}", module="watchdog")
         except asyncio.CancelledError:
             return
 
@@ -936,6 +1022,7 @@ class DesktopBridgeManager:
     async def save_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         self._invalidate_ts_cache()
         updated = save_local_bridge_config(patch, self.state_dir)
+        self._log_level = str(updated.get("logLevel") or "verbose")
         invalidate_config_caches()
         if "windowsStartup" in patch and patch["windowsStartup"] is not None:
             want_startup = bool(patch["windowsStartup"])
@@ -1252,6 +1339,7 @@ def build_desktop_app(
         async def handle(req: Request) -> dict[str, Any]:
             source = req.query_params.get("source", "all")
             status = req.query_params.get("status", "all")
+            level = req.query_params.get("level", "all")
             search = req.query_params.get("search", "")
             limit_raw = req.query_params.get("limit", "100")
             try:
@@ -1262,11 +1350,38 @@ def build_desktop_app(
             return await manager.get_all_call_logs(
                 source=source,
                 status=status,
+                level=level,
                 search=search,
                 limit=limit_val,
                 include_tcr=include_tcr,
             )
         return await api_wrapper(request, handle)
+
+    async def api_logs_export(request: Request) -> Response:
+        auth_err = _check_api_auth(request)
+        if auth_err:
+            return auth_err
+        source = request.query_params.get("source", "all")
+        status = request.query_params.get("status", "all")
+        level = request.query_params.get("level", "all")
+        search = request.query_params.get("search", "")
+        data = await manager.get_all_call_logs(
+            source=source,
+            status=status,
+            level=level,
+            search=search,
+            limit=400,
+            include_tcr=True,
+        )
+        lines = "\n".join(json.dumps(item, ensure_ascii=False) for item in data.get("logs", []))
+        return Response(
+            (lines + "\n") if lines else "",
+            media_type="application/x-ndjson; charset=utf-8",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": 'attachment; filename="vcp-gemini-bridge-logs.jsonl"',
+            },
+        )
 
     async def api_tcr_detail(request: Request) -> Response:
         return await api_wrapper(request, lambda req: manager.get_tcr_detail(req.path_params["record_id"]))
@@ -1314,6 +1429,7 @@ def build_desktop_app(
         Route("/api/godot/projects", api_godot_projects, methods=["POST"]),
         Route("/api/logs", api_logs, methods=["GET"]),
         Route("/api/call-logs", api_call_logs, methods=["GET"]),
+        Route("/api/logs/export", api_logs_export, methods=["GET"]),
         Route("/api/tcr/{record_id:str}", api_tcr_detail, methods=["GET"]),
         Route("/api/logs/clear", api_logs_clear, methods=["POST"]),
     ]

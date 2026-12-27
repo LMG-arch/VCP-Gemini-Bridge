@@ -28,6 +28,18 @@ from pydantic import Field
 from starlette.responses import JSONResponse, PlainTextResponse
 import uvicorn
 
+from bridge_logging import (
+    CALL_LOG_FILE_NAME,
+    CALL_LOG_KEEP_LINES,
+    CALL_LOG_MAX_BYTES,
+    append_bridge_event,
+    append_jsonl_record,
+    estimate_json_bytes,
+    finish_trace,
+    get_log_profile,
+    redact_value,
+    start_trace,
+)
 from godot_bridge import GodotBridge
 from vcp_client import VcpBridgeClient, VcpClientError, format_result_text
 from vcp_config import (
@@ -45,10 +57,6 @@ HOST_FORMAT = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net", 
 MOUNT_PATH_FORMAT = re.compile(r"(?:/[a-z0-9_-]{1,32})*")
 BODY_LIMIT = 2 * 1024 * 1024
 MAX_SAFE_DICT_CHARS = 48_000
-CALL_LOG_FILE_NAME = "mcp-call-logs.jsonl"
-CALL_LOG_MAX_BYTES = 2 * 1024 * 1024
-CALL_LOG_KEEP_LINES = 1000
-SENSITIVE_KEY_RE = re.compile(r"(token|secret|password|passwd|api_?key|authorization|endpoint\.?key)", re.I)
 TCR_ID_RE = re.compile(r"\btcr-[A-Za-z0-9_-]+\b")
 _LOG_WRITE_LOCK = threading.Lock()
 Limit = Annotated[int, Field(ge=1, le=100)]
@@ -81,29 +89,8 @@ def build_public_url(host: str | None, port: int, mount_path: str, key: bytes) -
 
 
 def redact_log_value(value: Any, *, max_str: int = 1200, depth: int = 0) -> Any:
-    """递归脱敏入参/返回值中的密钥字段并限制单值体积。"""
-    if depth >= 5:
-        return "…"
-    if isinstance(value, dict):
-        cleaned: dict[str, Any] = {}
-        for idx, (k, v) in enumerate(value.items()):
-            if idx >= 40:
-                cleaned["__truncated__"] = f"共 {len(value)} 项"
-                break
-            key_str = str(k)
-            if SENSITIVE_KEY_RE.search(key_str):
-                cleaned[key_str] = "[REDACTED]"
-            else:
-                cleaned[key_str] = redact_log_value(v, max_str=max_str, depth=depth + 1)
-        return cleaned
-    if isinstance(value, list):
-        items = [redact_log_value(item, max_str=max_str, depth=depth + 1) for item in value[:25]]
-        if len(value) > 25:
-            items.append(f"... 共 {len(value)} 项")
-        return items
-    if isinstance(value, str):
-        return value if len(value) <= max_str else f"{value[:max_str]}…(共{len(value)}字)"
-    return value
+    """递归脱敏入参/返回值中的密钥字段，折叠大体积 base64 图像并限制单值体积。"""
+    return redact_value(value, max_str=max_str, max_depth=5, max_keys=60, max_items=40, _depth=depth)
 
 
 def _extract_record_id(data: Any) -> str:
@@ -138,6 +125,16 @@ def _summarize_mcp_call(func_name: str, kwargs: dict[str, Any], result: Any, err
     elif func_name == "vcp_projectforge" and kwargs.get("command"):
         target_hint = str(kwargs["command"])
         display_name = f"vcp_projectforge.{target_hint}"
+    elif func_name in {"vcp_computer_exec", "vcp_computer_file", "vcp_computer_desktop"} and kwargs.get("action"):
+        target_hint = str(kwargs["action"])
+        display_name = f"{func_name}.{target_hint}"
+        if kwargs.get("target_device"):
+            target_hint += f"@{kwargs['target_device']}"
+    elif func_name == "vcp_computer_search":
+        mode_s = str(kwargs.get("mode") or "code")
+        q_s = str(kwargs.get("query") or "")[:28]
+        display_name = f"vcp_computer_search.{mode_s}"
+        target_hint = f"{q_s}" + (f"@{kwargs['target_device']}" if kwargs.get("target_device") else "")
     elif func_name in {"vcp_godot_project", "vcp_godot_scene", "vcp_godot_runtime"} and kwargs.get("action"):
         target_hint = str(kwargs["action"])
         display_name = f"{func_name}.{target_hint}"
@@ -173,19 +170,13 @@ def _summarize_mcp_call(func_name: str, kwargs: dict[str, Any], result: Any, err
 
 def append_mcp_call_log(state_dir: Path, entry: dict[str, Any]) -> None:
     """线程安全地追加脱敏后的 MCP 工具调用审计记录（超过阈值自动滚动）。"""
-    log_path = state_dir / CALL_LOG_FILE_NAME
-    line = json.dumps(entry, ensure_ascii=False) + "\n"
-    try:
-        with _LOG_WRITE_LOCK:
-            state_dir.mkdir(parents=True, exist_ok=True)
-            if log_path.exists() and not log_path.is_symlink() and log_path.stat().st_size > CALL_LOG_MAX_BYTES:
-                tail_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-CALL_LOG_KEEP_LINES:]
-                log_path.write_text("\n".join(tail_lines) + ("\n" if tail_lines else ""), encoding="utf-8")
-            if not log_path.is_symlink():
-                with log_path.open("a", encoding="utf-8") as fh:
-                    fh.write(line)
-    except OSError:
-        pass
+    append_jsonl_record(
+        state_dir,
+        CALL_LOG_FILE_NAME,
+        entry,
+        max_bytes=CALL_LOG_MAX_BYTES,
+        keep_lines=CALL_LOG_KEEP_LINES,
+    )
 
 
 class SecretEndpoint:
@@ -348,7 +339,7 @@ def build_app(
     state_dir: Path | None = None,
     shutdown_cb: Any = None,
 ) -> SecretEndpoint:
-    """构建带 22 个 VCP MCP 工具（含 5 个 Godot 远程双模工具）与快捷 Prompts 的 Streamable HTTP 应用。"""
+    """构建带 26 个 VCP MCP 工具（含 4 个计算机控制工具与 5 个 Godot 远程双模工具）与快捷 Prompts 的 Streamable HTTP 应用。"""
     godot = GodotBridge(client)
     mcp = FastMCP(
         "VCP Gemini Bridge",
@@ -360,7 +351,7 @@ def build_app(
             "务必先主动调用 `vcp_recall_memory(query=本轮关键词, conversation_context=前几轮要点)` 召唤 VCP 原生 RAG（含元思考拓扑/TimeLine/TDB）、RiverMemo 与 OneRing 流水；需要深查时间因果演进时传 `deep=True`（触发 LightMemo 调查）。严禁凭空猜测或脑补历史！\n"
             "3. 一键写回闭环：当对话达成重要结论、确立长期偏好/规则、排障收口或跨端信息值得保留时，"
             "务必在回复前/末尾主动调用 `vcp_save_memory(content=..., tags=[...], user_summary=..., assistant_summary=...)` 一次并发写入 DailyNote 长期日记与 OneRing 跨端流水。\n"
-            "4. 多电脑设备锁与协同：当用户要操作某台电脑或切换目标机时，先调 `vcp_list_devices` 查看在线的 VCPChat 电脑；用 `vcp_lock_device(device=别名, action='lock')` 把当前对话锁定到指定电脑（`unlock` 解除，`status` 查看）。记忆/日记/OneRing 永远走主服务器，电脑本地工具（如 FileOperator、PowerShellExecutor、ScreenPilot）自动严格定向至锁定电脑，离线时绝不偷偷切去其他电脑！单次跨机可给 `vcp_call_tool` 传 `target_device`。\n"
+            "4. 多电脑控制与设备锁：先调 `vcp_list_devices` 查看在线的 VCPChat 电脑；用 `vcp_lock_device(device=别名, action='lock')` 把当前对话锁定到指定电脑。控制电脑优先使用 4 个一等工具：`vcp_computer_exec`（执行 PowerShell/管理终端池与后台任务）、`vcp_computer_file`（文件读写/diff/目录/下载）、`vcp_computer_search`（Everything 毫秒搜文件与 ripgrep 代码搜索）、`vcp_computer_desktop`（ScreenPilot 截图/UI 树/点击/输入/滚动/打开浏览器）。传 `target_device='server'` 可直操作主服务器后端；未传时严格遵循当前对话设备锁，离线时绝不偷偷切去其他电脑！\n"
             "5. Godot 远程控制（默认优先目标电脑如 home-pc）：先调 `vcp_godot_status` 查看 Godot 版本/工程/实时编辑器插件状态；项目管理、读写脚本、`--check-only` 检查、UID 与安装插件用 `vcp_godot_project`；场景树检查与节点增删改用 `vcp_godot_scene`（实时插件在线走 Undo/Redo，离线自动无头执行 `godot_operations.gd`）；启动编辑器/运行/停止/看日志/截图用 `vcp_godot_runtime`；扩展命令用 `vcp_godot_exec`。\n"
             "6. V工程协同用 `vcp_projectforge`；其他 VCP 插件先用 `vcp_list_tools` / `vcp_get_tool_detail` 查参数，再用 `vcp_call_tool` 执行。"
         ),
@@ -386,27 +377,53 @@ def build_app(
             async def run(*args, **kwargs):
                 started = time.perf_counter()
                 now_dt = datetime.now().astimezone()
-                safe_args = redact_log_value(kwargs if kwargs else {"args": list(args)})
+                log_lvl = getattr(client.settings, "log_level", "verbose")
+                profile = get_log_profile(log_lvl)
+                raw_args_obj = kwargs if kwargs else {"args": list(args)}
+                safe_args = redact_value(
+                    raw_args_obj,
+                    max_str=profile["arg_str"],
+                    max_depth=profile["depth"],
+                    max_keys=profile["max_keys"],
+                    max_items=profile["max_items"],
+                )
+                arg_bytes = estimate_json_bytes(raw_args_obj)
+                tok_id, tok_ctx, trace_ctx = start_trace()
                 result: Any = None
                 error_msg = ""
+                error_type = ""
                 status = "success"
                 try:
                     result = await function(*args, **kwargs)
                     return result
                 except (ToolError, VcpClientError, ConfigError) as exc:
                     status = "failure"
+                    error_type = type(exc).__name__
                     error_msg = str(exc)
                     raise ToolError(error_msg) from None
                 except Exception as exc:
                     status = "failure"
-                    error_msg = f"VCP 工具执行异常（{type(exc).__name__}）。"
+                    error_type = type(exc).__name__
+                    error_msg = f"VCP 工具执行异常（{error_type}）。"
                     raise ToolError(error_msg) from None
                 finally:
                     duration_ms = int((time.perf_counter() - started) * 1000)
                     display_name, summary = _summarize_mcp_call(function.__name__, kwargs, result, error_msg)
                     record_id = _extract_record_id(result) if status == "success" else ""
+                    res_bytes = estimate_json_bytes(result) if status == "success" else 0
+                    attempts = list(trace_ctx.get("attempts") or [])
+                    retry_count = int(trace_ctx.get("retryCount") or 0)
+                    target_dev = str(trace_ctx.get("targetDevice") or kwargs.get("target_device") or "")
+                    dev_src = str(trace_ctx.get("deviceSource") or "")
+                    transport_used = str(trace_ctx.get("transport") or "")
+                    if isinstance(result, dict) and not transport_used and result.get("transport"):
+                        transport_used = str(result.get("transport"))
+                    if isinstance(result, dict) and not target_dev and result.get("targetDevice"):
+                        target_dev = str(result.get("targetDevice"))
+
                     entry = {
                         "id": f"mcp-{int(now_dt.timestamp() * 1000)}-{secrets.token_hex(4)}",
+                        "traceId": trace_ctx["traceId"],
                         "ts": now_dt.isoformat(timespec="milliseconds"),
                         "time": now_dt.strftime("%H:%M:%S"),
                         "source": "mcp",
@@ -417,16 +434,60 @@ def build_app(
                         "rawTool": function.__name__,
                         "caller": str(kwargs.get("agent_name") or "GeminiWeb"),
                         "durationMs": duration_ms,
+                        "targetDevice": target_dev or None,
+                        "deviceSource": dev_src or None,
+                        "transport": transport_used or None,
+                        "retryCount": retry_count,
+                        "argSizeBytes": arg_bytes,
+                        "resultSizeBytes": res_bytes,
+                        "phaseTimings": dict(trace_ctx.get("timings") or {}) or None,
+                        "attempts": attempts if (attempts and log_lvl in {"verbose", "debug"}) else None,
                         "recordId": record_id,
                         "summary": summary,
                         "arguments": safe_args,
-                        "result": redact_log_value(result, max_str=3200) if status == "success" else None,
+                        "result": (
+                            redact_value(
+                                result,
+                                max_str=profile["res_str"],
+                                max_depth=profile["depth"],
+                                max_keys=profile["max_keys"],
+                                max_items=profile["max_items"],
+                            )
+                            if status == "success"
+                            else None
+                        ),
                         "error": error_msg or None,
+                        "errorType": error_type or None,
                     }
+                    finish_trace(tok_id, tok_ctx)
                     await asyncio.to_thread(append_mcp_call_log, log_state_dir, entry)
+                    if status == "failure" or retry_count > 0 or duration_ms >= 3000:
+                        await asyncio.to_thread(
+                            append_bridge_event,
+                            log_state_dir,
+                            level="error" if status == "failure" else "warn",
+                            module="mcp",
+                            message=(
+                                f"{display_name} {'失败' if status == 'failure' else '慢请求/发生重试'}："
+                                f"{duration_ms}ms · 重试 {retry_count} 次"
+                                + (f" · 目标 {target_dev}" if target_dev else "")
+                                + (f" · {error_msg[:180]}" if error_msg else "")
+                            ),
+                            trace_id=entry["traceId"],
+                            detail={
+                                "tool": display_name,
+                                "durationMs": duration_ms,
+                                "retryCount": retry_count,
+                                "targetDevice": target_dev,
+                                "errorType": error_type,
+                            },
+                            configured_level=log_lvl,
+                        )
                     tcr_suffix = f" ({record_id})" if record_id else ""
+                    dev_suffix = f" @{target_dev}" if target_dev else ""
+                    retry_suffix = f" [重试{retry_count}]" if retry_count > 0 else ""
                     print(
-                        f"[CALL] {display_name} · {status} · {duration_ms}ms{tcr_suffix}",
+                        f"[CALL] [{entry['traceId']}] {display_name}{dev_suffix} · {status} · {duration_ms}ms{retry_suffix}{tcr_suffix}",
                         flush=True,
                     )
 
@@ -739,6 +800,184 @@ def build_app(
             action=action,
             lock_key=effective_key,
             force=force,
+        )
+
+    @vcp_tool(read_only=False, open_world=True)
+    async def vcp_computer_exec(
+        action: str = "run",
+        script: str = "",
+        working_directory: str = "",
+        terminal_id: str = "",
+        terminal_label: str = "",
+        terminal_target: str = "",
+        new_session: bool = False,
+        return_mode: str = "",
+        require_admin: bool = False,
+        is_long_running: bool = False,
+        task_id: str = "",
+        max_lines: int = 200,
+        tail_chars: int = 4000,
+        target_device: str = "",
+        lock_key: str = "",
+    ) -> dict[str, Any]:
+        """[计算机控制·终端] 在目标 VCPChat 电脑（PowerShellExecutor，默认遵循设备锁）或主服务器（target_device='server'）执行 PowerShell 命令、查询终端屏幕或管理后台任务。action 支持 run/query/interrupt/list_terminals/bg_query/bg_list/bg_cancel/end_interactive。"""
+        effective_key = lock_key.strip() or _MCP_LOCK_KEY.get()
+        return await client.computer_exec(
+            action=action,
+            script=script,
+            working_directory=working_directory,
+            terminal_id=terminal_id,
+            terminal_label=terminal_label,
+            terminal_target=terminal_target,
+            new_session=new_session,
+            return_mode=return_mode,
+            require_admin=require_admin,
+            is_long_running=is_long_running,
+            task_id=task_id,
+            max_lines=max_lines,
+            tail_chars=tail_chars,
+            target_device=target_device,
+            lock_key=effective_key,
+        )
+
+    @vcp_tool(read_only=False, open_world=True)
+    async def vcp_computer_file(
+        action: str,
+        path: str = "",
+        content: str = "",
+        dest: str = "",
+        lines: str = "",
+        target: str = "",
+        replace: str = "",
+        show_hidden: bool = False,
+        url: str = "",
+        file_name: str = "",
+        target_device: str = "",
+        lock_key: str = "",
+    ) -> dict[str, Any]:
+        """[计算机控制·文件] 在目标 VCPChat 电脑（FileOperator，默认遵循设备锁）或主服务器（target_device='server'）执行文件读写、局部 diff、目录管理、复制移动删除与网络下载。action 支持 allowed_dirs/list/info/read/write/append/edit/diff/mkdir/copy/move/rename/delete/web_read/download。"""
+        effective_key = lock_key.strip() or _MCP_LOCK_KEY.get()
+        return await client.computer_file(
+            action=action,
+            path=path,
+            content=content,
+            dest=dest,
+            lines=lines,
+            target=target,
+            replace=replace,
+            show_hidden=show_hidden,
+            url=url,
+            file_name=file_name,
+            target_device=target_device,
+            lock_key=effective_key,
+        )
+
+    @vcp_tool(read_only=True)
+    async def vcp_computer_search(
+        query: str,
+        mode: str = "code",
+        search_path: str = "",
+        include: str = "",
+        is_regex: bool = False,
+        case_sensitive: bool = False,
+        whole_word: bool = False,
+        context_lines: int = 2,
+        max_results: int = 50,
+        target_device: str = "",
+        lock_key: str = "",
+    ) -> dict[str, Any]:
+        """[计算机控制·搜索] 在目标 VCPChat 电脑或主服务器（target_device='server'）搜索代码内容（mode='code'，ripgrep）或按文件名毫秒级搜索（mode='file'，Everything）。"""
+        effective_key = lock_key.strip() or _MCP_LOCK_KEY.get()
+        return await client.computer_search(
+            query=query,
+            mode=mode,
+            search_path=search_path,
+            include=include,
+            is_regex=is_regex,
+            case_sensitive=case_sensitive,
+            whole_word=whole_word,
+            context_lines=context_lines,
+            max_results=max_results,
+            target_device=target_device,
+            lock_key=effective_key,
+        )
+
+    @vcp_tool(read_only=False, open_world=True)
+    async def vcp_computer_desktop(
+        action: str = "capture",
+        x: float = 0.0,
+        y: float = 0.0,
+        button: str = "left",
+        clicks: int = 1,
+        text: str = "",
+        enter: bool = False,
+        direction: str = "down",
+        amount: int = 3,
+        window_title: str = "",
+        process_name: str = "",
+        hwnd: int = 0,
+        element_id: str = "",
+        name: str = "",
+        automation_id: str = "",
+        control_type: str = "",
+        ui_action: str = "",
+        description: str = "",
+        verify_text: str = "",
+        match_mode: str = "fuzzy",
+        index: int = 1,
+        background: bool = False,
+        relative_to_window: bool = False,
+        report_changes: bool = False,
+        max_depth: int = 5,
+        max_items: int = 80,
+        ocr: bool = False,
+        save: bool = False,
+        filename: str = "",
+        image_format: str = "jpeg",
+        quality: int = 75,
+        timeout_ms: int = 5000,
+        url: str = "",
+        target_device: str = "",
+        lock_key: str = "",
+    ) -> dict[str, Any]:
+        """[计算机控制·桌面 GUI] 控制目标 VCPChat 电脑桌面（ScreenPilot）或打开 VCPChat 共享浏览器（LoomController）。action 支持 capture/windows/inspect/click_at/click_text/type/scroll/ui_action/interact/wait_for_text/wait_for_element/open_browser。截图建议配合 ocr=True 或 save=True。"""
+        effective_key = lock_key.strip() or _MCP_LOCK_KEY.get()
+        return await client.computer_desktop(
+            action=action,
+            x=x,
+            y=y,
+            button=button,
+            clicks=clicks,
+            text=text,
+            enter=enter,
+            direction=direction,
+            amount=amount,
+            window_title=window_title,
+            process_name=process_name,
+            hwnd=hwnd,
+            element_id=element_id,
+            name=name,
+            automation_id=automation_id,
+            control_type=control_type,
+            ui_action=ui_action,
+            description=description,
+            verify_text=verify_text,
+            match_mode=match_mode,
+            index=index,
+            background=background,
+            relative_to_window=relative_to_window,
+            report_changes=report_changes,
+            max_depth=max_depth,
+            max_items=max_items,
+            ocr=ocr,
+            save=save,
+            filename=filename,
+            image_format=image_format,
+            quality=quality,
+            timeout_ms=timeout_ms,
+            url=url,
+            target_device=target_device,
+            lock_key=effective_key,
         )
 
     @vcp_tool(read_only=False, open_world=True)

@@ -2,6 +2,16 @@
 
 本项目采用语义化演进记录关键里程碑。
 
+## v0.6.0（2026-12-27）— 计算机控制一等工具、连接稳定性优化与全链路日志
+
+- **新增 4 个计算机控制一等 MCP 工具**（总计 **26 个**，零 `anyOf/oneOf`）：`vcp_computer_exec`、`vcp_computer_file`、`vcp_computer_search`、`vcp_computer_desktop`（支持 `target_device="server"` 直达后端，默认严格遵循对话设备锁；大截图自动摘要保护防止撑爆手机/网页端响应）。
+- **连接稳定性与速度优化**：
+  - `httpx` 连接池扩容（`48 / 24 / 90s`），分离 `connect` / `read` / `write` / `pool` 超时，幂等请求支持瞬态 `502/503/504` / `ReadError` / `ConnectError` 自动重置连接池与指数退避重试；
+  - `memory_search` 的原生 RAG 通道支持失败零等待立即降级至 `/v1/memory/search`；
+  - `device-locks.json` 升级为 `(mtime_ns, size)` 指纹缓存，`load_agents`/`scan_vcp_plugins` 热缓存升至 `30s`，新增 `probe_health`（2.5s）与 `list_devices`（2.0s）短缓存；
+  - 桌面控制中心 `watchdog_loop` 引入指数退避（12s→60s）与低频 Tailscale 巡检（约 36s 一次）。
+- **全链路结构化日志与指标观测**：新增 `bridge_logging.py`（支持 `logLevel`: `minimal/standard/verbose/debug`、`traceId`、目标设备与来源、传输通道、重试次数、分段耗时 `phaseTimings`、下游请求轨迹 `attempts`、持久化 `bridge-events.jsonl`、base64 大图/Bearer/密钥增强脱敏）；桌面控制中心总览展示各通道延迟 `ms` 与性能统计条，日志页新增「运行事件」分类、级别筛选与 `导出 JSONL`。
+
 ## v0.5.0（2026-12-22）— Godot 4.x 双模远程控制与文档规整
 
 - **新增 Godot 4.x 双模控制**：融合 `Coding-Solo/godot-mcp` 与 `tomyud1/godot-mcp` 设计，提供集中式无头脚本 `godot_addon/godot_operations.gd`（部署至目标机私有缓存，零污染工程）与零依赖实时编辑器插件 `godot_addon/addons/vcp_godot_mcp/`（`127.0.0.1:6505`，支持 Undo/Redo 与视口截图）。

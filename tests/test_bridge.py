@@ -369,7 +369,7 @@ class McpServerAsgiTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(list_res.status_code, 200)
                     tools = list_res.json()["result"]["tools"]
-                    self.assertEqual(len(tools), 22)
+                    self.assertEqual(len(tools), 26)
                     tool_names = {t["name"] for t in tools}
                     self.assertIn("vcp_recall_memory", tool_names)
                     self.assertIn("vcp_save_memory", tool_names)
@@ -380,6 +380,10 @@ class McpServerAsgiTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("vcp_godot_scene", tool_names)
                     self.assertIn("vcp_godot_runtime", tool_names)
                     self.assertIn("vcp_godot_exec", tool_names)
+                    self.assertIn("vcp_computer_exec", tool_names)
+                    self.assertIn("vcp_computer_file", tool_names)
+                    self.assertIn("vcp_computer_search", tool_names)
+                    self.assertIn("vcp_computer_desktop", tool_names)
                     for tool in tools:
                         schema_text = json.dumps(tool["inputSchema"])
                         self.assertNotIn("anyOf", schema_text, f"{tool['name']} schema contains anyOf")
@@ -1141,6 +1145,152 @@ class GodotBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code, 0)
         parsed = _extract_marked_json(text)
         self.assertEqual(parsed["godotVersion"], "4.8.stable")
+
+
+class ComputerControlAndLoggingTests(unittest.IsolatedAsyncioTestCase):
+    def test_logging_config_and_redaction(self) -> None:
+        from bridge_logging import redact_value
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            saved = save_local_bridge_config({
+                "logLevel": "debug",
+                "httpRetryCount": 3,
+                "httpConnectTimeout": 4.5,
+            }, state_dir=state_dir)
+            self.assertEqual(saved["logLevel"], "debug")
+            self.assertEqual(saved["httpRetryCount"], 3)
+            self.assertEqual(saved["httpConnectTimeout"], 4.5)
+
+            with self.assertRaises(ConfigError):
+                save_local_bridge_config({"logLevel": "ultra"}, state_dir=state_dir)
+            with self.assertRaises(ConfigError):
+                save_local_bridge_config({"httpRetryCount": 9}, state_dir=state_dir)
+            with self.assertRaises(ConfigError):
+                save_local_bridge_config({"httpConnectTimeout": 0.2}, state_dir=state_dir)
+
+        fake_img = "data:image/jpeg;base64," + ("A" * 1600)
+        redacted = redact_value({
+            "authorization": "Bearer super-secret-token-12345",
+            "note": f"url=https://demo.ts.net/vcp/mcp/{'a' * 64} Bearer another-secret-999",
+            "image": fake_img,
+            "godotAddonToken": "g-tok",
+        })
+        self.assertEqual(redacted["authorization"], "[REDACTED]")
+        self.assertEqual(redacted["godotAddonToken"], "[REDACTED]")
+        self.assertNotIn("a" * 64, redacted["note"])
+        self.assertNotIn("another-secret-999", redacted["note"])
+        self.assertIn("base64", redacted["image"])
+
+    async def test_computer_tools_mapping_retry_trace_and_image_guard(self) -> None:
+        from bridge_logging import finish_trace, start_trace
+
+        calls: list[tuple[str, dict]] = []
+        flaky = {"count": 0}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            name = body["name"]
+            args = body["arguments"]
+            calls.append((name, args))
+            if name == "FileOperator" and args.get("command") == "ReadFile" and flaky["count"] < 1:
+                flaky["count"] += 1
+                return httpx.Response(503, json={"error": "temporary busy"})
+            if name == "ScreenPilot" and args.get("command") == "ScreenCapture":
+                if args.get("format") == "png":
+                    return httpx.Response(200, json={
+                        "content": [
+                            {"type": "image", "mimeType": "image/png", "data": "C" * 32_000},
+                            {"type": "text", "text": "captured"},
+                        ]
+                    })
+                return httpx.Response(200, json={"ok": True, "image": "B" * 30_000, "width": 1920, "height": 1080})
+            return httpx.Response(200, json={"ok": True, "tool": name, "cmd": args.get("command")})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = VcpSettings(
+                human_tool_token="ht-tok",
+                http_retry_count=2,
+                http_connect_timeout=2.0,
+                log_level="verbose",
+                state_dir=Path(tmp) / "state",
+            )
+            client = VcpBridgeClient(settings, transport=httpx.MockTransport(handler))
+            tok_id, tok_ctx, trace_ctx = start_trace()
+            try:
+                # 1. PowerShellExecutor（含 working_directory）与 server 切换
+                await client.computer_exec(action="run", script="Get-Date", working_directory=r"D:\work", target_device="work-pc")
+                self.assertEqual(calls[-1][0], "PowerShellExecutor")
+                self.assertEqual(calls[-1][1]["command"], "ExecutePowerShell")
+                self.assertIn("Set-Location -LiteralPath 'D:\\work'", calls[-1][1]["powershell"])
+                self.assertEqual(calls[-1][1]["_target_device"], "work-pc")
+
+                await client.computer_exec(action="run", script="hostname", target_device="server")
+                self.assertEqual(calls[-1][0], "ServerPowerShellExecutor")
+                self.assertEqual(calls[-1][1]["command"], "hostname")
+
+                # 2. FileOperator 503 幂等退避重试 + diff/server 映射
+                r_read = await client.computer_file(action="read", path=r"D:\a.txt", lines="head:20", target_device="work-pc")
+                self.assertTrue(r_read["ok"])
+                self.assertEqual(flaky["count"], 1)
+                self.assertGreaterEqual(trace_ctx["retryCount"], 1)
+
+                await client.computer_file(action="diff", path=r"D:\a.txt", target="old", replace="new", target_device="server")
+                self.assertEqual(calls[-1][0], "ServerFileOperator")
+                self.assertEqual(calls[-1][1]["command"], "ApplyDiff")
+                self.assertNotIn("_target_device", calls[-1][1])
+
+                # 3. Search 双模映射
+                await client.computer_search(query="foo", mode="file", max_results=15, target_device="work-pc")
+                self.assertEqual(calls[-1][0], "LocalSearchController")
+                await client.computer_search(query="def bar", mode="code", include="*.py", target_device="server")
+                self.assertEqual(calls[-1][0], "ServerCodeSearcher")
+
+                # 4. Desktop 截图大图折叠（扁平字段 + 嵌套 MCP content[].image）& open_browser
+                cap = await client.computer_desktop(action="capture", ocr=True, target_device="work-pc")
+                self.assertIn("base64 image omitted", cap["image"])
+                self.assertGreater(cap["imageOmittedSizeBytes"], 20_000)
+
+                cap_nested = await client.computer_desktop(action="capture", image_format="png", target_device="work-pc")
+                self.assertIn("base64 image omitted", cap_nested["content"][0]["data"])
+                self.assertEqual(cap_nested["content"][1]["text"], "captured")
+
+                await client.computer_desktop(action="open_browser", url="https://example.com", target_device="work-pc")
+                self.assertEqual(calls[-1][0], "LoomController")
+                self.assertEqual(calls[-1][1]["command"], "OpenVCPChatBrowser")
+
+                # 5. Metrics 快照校验
+                metrics = client.get_metrics()
+                self.assertGreaterEqual(metrics["totalRequests"], 7)
+                self.assertGreaterEqual(metrics["retryCount"], 1)
+                self.assertIn("humanTool", metrics["byService"])
+            finally:
+                finish_trace(tok_id, tok_ctx)
+                await client.aclose()
+
+    async def test_desktop_logs_event_filter_and_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            manager = desktop_server.DesktopBridgeManager(state_dir=state_dir, manage_startup_registry=False)
+            manager.log("warn", "测试告警事件：连接短暂抖动", module="watchdog", detail={"retry": 1})
+            manager.log("info", "测试普通日志", module="console")
+            app, token = desktop_server.build_desktop_app(manager, ui_port=18779)
+            headers = {"Host": "127.0.0.1:18779", "X-Desktop-Token": token}
+            try:
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:18779") as ac:
+                    res = await ac.get("/api/call-logs?source=event&level=warn&includeTcr=false", headers=headers)
+                    self.assertEqual(res.status_code, 200)
+                    data = res.json()
+                    self.assertTrue(data["ok"])
+                    self.assertGreaterEqual(data["counts"]["event"], 1)
+                    self.assertTrue(all(item["level"] == "warn" for item in data["logs"]))
+
+                    exp = await ac.get("/api/logs/export?source=event&level=warn", headers=headers)
+                    self.assertEqual(exp.status_code, 200)
+                    self.assertIn("application/x-ndjson", exp.headers.get("content-type", ""))
+                    self.assertIn("测试告警事件", exp.text)
+            finally:
+                await manager.aclose()
 
 
 if __name__ == "__main__":

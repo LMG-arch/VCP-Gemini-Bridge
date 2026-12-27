@@ -7,9 +7,9 @@ Gemini（网页 / 手机 App）
    ↓  HTTPS 443 (/vcp/mcp/<64位密钥>)
 Tailscale Funnel
    ↓  127.0.0.1:8770（与根路径 / 其他服务和平共存）
-VCP-Gemini-Bridge (Streamable HTTP MCP · 22 个工具)
+VCP-Gemini-Bridge (Streamable HTTP MCP · 26 个工具)
    ├── 记忆与日记：VCPToolBox (6005 / 6007 · RiverMemo / 原生 RAG / DailyNote / OneRing)
-   ├── 多机协同：ShadowDistributedRouter → office-pc / home-pc / 任意在线 VCPChat 节点
+   ├── 多机协同与电脑控制：PowerShellExecutor / FileOperator / Search / ScreenPilot (office-pc / home-pc / 任意在线节点)
    └── Godot 4.x：双模桥接（实时编辑器插件 127.0.0.1:6505 + 无头 godot_operations.gd）
 ```
 
@@ -62,7 +62,7 @@ cd VCP-Gemini-Bridge
 
 ---
 
-## 暴露的 22 个核心 MCP 工具
+## 暴露的 26 个核心 MCP 工具
 
 所有暴露给 Gemini 的工具 Schema 均严格避免 `anyOf` / `oneOf`，保证网页端与手机端 Gemini 高兼容解析。
 
@@ -93,7 +93,16 @@ cd VCP-Gemini-Bridge
 | `vcp_list_devices` | 列出已登记与实时在线的 VCPChat 分布式电脑（别名、IP、工具清单） | 只读 |
 | `vcp_lock_device` | 锁定 / 解锁 / 查询当前对话绑定的目标电脑（`lock` / `unlock` / `status`），离线严格拦截 | 写入 |
 
-### 4. Godot 4.x 双模远程控制（5 个）
+### 4. 计算机控制一等工具（4 个）
+
+| 工具 | 作用 | 权限 |
+| --- | --- | --- |
+| `vcp_computer_exec` | 目标 VCPChat 电脑（`PowerShellExecutor`）或主服务器（`target_device="server"`）执行 PowerShell、管理终端池与后台任务 | 执行 |
+| `vcp_computer_file` | 目标电脑（`FileOperator`）或主服务器文件读写、局部 diff、目录管理、移动删除与下载 | 读写 |
+| `vcp_computer_search` | Everything 毫秒级搜文件（`mode="file"`）或 ripgrep 代码搜索（`mode="code"`） | 只读 |
+| `vcp_computer_desktop` | 目标电脑桌面 GUI 控制（`ScreenPilot` 截图/UI 树/点击/输入/滚动/等待）或打开侧栏浏览器（`LoomController`） | 执行 |
+
+### 5. Godot 4.x 双模远程控制（5 个）
 
 | 工具 | 作用 | 权限 |
 | --- | --- | --- |
@@ -103,7 +112,7 @@ cd VCP-Gemini-Bridge
 | `vcp_godot_runtime` | 运行态控制：`launch_editor` / `run_project`（托管 PID）/ `stop` / `logs` / `capture_screenshot` / `eval_script` | 执行 |
 | `vcp_godot_exec` | 通用高级路由入口：将自定义 `command` 与 `params` 转发至实时插件或无头脚本 | 执行 |
 
-### 5. 插件发现、V 工程与审计（5 个）
+### 6. 插件发现、V 工程与审计（5 个）
 
 | 工具 | 作用 | 权限 |
 | --- | --- | --- |
@@ -119,8 +128,9 @@ cd VCP-Gemini-Bridge
 
 ```text
 VCP-Gemini-Bridge/
-├── server.py                   # Streamable HTTP MCP 服务端、安全网关与 22 个工具定义
-├── vcp_config.py               # 配置合并、SSRF 校验、人设清洗、插件扫描与 Godot 配置校验
+├── server.py                   # Streamable HTTP MCP 服务端、安全网关与 26 个工具定义
+├── bridge_logging.py           # 统一结构化日志、增强脱敏、全链路 traceId 与连接指标
+├── vcp_config.py               # 配置合并、SSRF 校验、人设清洗、插件扫描与 Godot/日志/重试配置校验
 ├── vcp_client.py               # VCPToolBox 异步客户端（记忆、日记、OneRing、设备锁、V 工程）
 ├── godot_bridge.py             # Godot 4.x 双模桥接与传输层（VCP 优先 + OpenSSH 兜底）
 ├── desktop_app.py              # 桌面控制中心独立窗体入口（兼容 pythonw 无控制台）

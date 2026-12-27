@@ -20,5 +20,8 @@
   "godotAddonPort": 6505,
   "autoStartService": true,
   "autoKeepAlive": true,
-  "windowsStartup": false
+  "windowsStartup": false,
+  "logLevel": "verbose",
+  "httpRetryCount": 2,
+  "httpConnectTimeout": 5.0
 }

@@ -19,12 +19,13 @@ KEY_FORMAT = re.compile(r"[0-9a-f]{64}")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]+$")
 SAFE_SSH_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:\-]{0,127}$")
 VALID_GODOT_TRANSPORTS = frozenset({"auto", "vcp", "ssh"})
+VALID_LOG_LEVELS = frozenset({"minimal", "standard", "verbose", "debug"})
 DEFAULT_STATE_DIR_NAME = "VCPGeminiBridge"
 _CACHE_LOCK = threading.RLock()
 _AGENTS_CACHE: dict[tuple[str, str, str, str], tuple[float, tuple[int, int, int], dict[str, Any]]] = {}
 _PLUGINS_CACHE: dict[tuple[str, str], tuple[float, tuple[int, int], list[dict[str, Any]]]] = {}
 _PERSONA_CACHE: dict[tuple[str, int, int], str] = {}
-_CACHE_TTL_SECONDS = 8.0
+_CACHE_TTL_SECONDS = 30.0
 
 
 def _stat_mtime_ns(path: Path | None) -> int:
@@ -60,6 +61,27 @@ def _safe_addon_port(raw: Any) -> int:
     except (TypeError, ValueError):
         pass
     return 6505
+
+
+def _safe_retry_count(raw: Any) -> int:
+    try:
+        val = int(raw)
+        return max(0, min(5, val))
+    except (TypeError, ValueError):
+        return 2
+
+
+def _safe_connect_timeout(raw: Any) -> float:
+    try:
+        val = float(raw)
+        return max(1.0, min(30.0, val))
+    except (TypeError, ValueError):
+        return 5.0
+
+
+def _safe_log_level(raw: Any) -> str:
+    val = str(raw or "verbose").strip().lower()
+    return val if val in VALID_LOG_LEVELS else "verbose"
 
 
 def is_endpoint_allowed(url: str) -> bool:
@@ -198,6 +220,9 @@ def load_local_bridge_config(state_dir: Path | None = None) -> dict[str, Any]:
         "autoStartService": bool(cfg.get("autoStartService", True)),
         "autoKeepAlive": bool(cfg.get("autoKeepAlive", True)),
         "windowsStartup": bool(cfg.get("windowsStartup", False)),
+        "logLevel": _safe_log_level(cfg.get("logLevel", "verbose")),
+        "httpRetryCount": _safe_retry_count(cfg.get("httpRetryCount", 2)),
+        "httpConnectTimeout": _safe_connect_timeout(cfg.get("httpConnectTimeout", 5.0)),
         "hasLocalMemoryToken": bool(str(cfg.get("memoryToken", "") or "").strip()),
         "hasLocalHumanToolToken": bool(str(cfg.get("humanToolToken", "") or "").strip()),
         "configPath": str(resolved / "config.json"),
@@ -310,6 +335,30 @@ def save_local_bridge_config(patch: dict[str, Any], state_dir: Path | None = Non
         if bool_key in patch and patch[bool_key] is not None:
             next_cfg[bool_key] = bool(patch[bool_key])
 
+    if "logLevel" in patch and patch["logLevel"] is not None:
+        raw_lvl = str(patch["logLevel"] or "").strip().lower()
+        if raw_lvl not in VALID_LOG_LEVELS:
+            raise ConfigError("logLevel 仅支持 minimal、standard、verbose 或 debug。")
+        next_cfg["logLevel"] = raw_lvl
+
+    if "httpRetryCount" in patch and patch["httpRetryCount"] is not None and str(patch["httpRetryCount"]).strip() != "":
+        try:
+            rc = int(patch["httpRetryCount"])
+        except (TypeError, ValueError) as exc:
+            raise ConfigError("httpRetryCount 必须为整数。") from exc
+        if not 0 <= rc <= 5:
+            raise ConfigError("httpRetryCount 必须在 0 到 5 之间。")
+        next_cfg["httpRetryCount"] = rc
+
+    if "httpConnectTimeout" in patch and patch["httpConnectTimeout"] is not None and str(patch["httpConnectTimeout"]).strip() != "":
+        try:
+            ct = float(patch["httpConnectTimeout"])
+        except (TypeError, ValueError) as exc:
+            raise ConfigError("httpConnectTimeout 必须为数字（秒）。") from exc
+        if not 1.0 <= ct <= 30.0:
+            raise ConfigError("httpConnectTimeout 必须在 1 到 30 秒之间。")
+        next_cfg["httpConnectTimeout"] = round(ct, 1)
+
     if patch.get("clearMemoryToken") is True:
         next_cfg.pop("memoryToken", None)
     elif isinstance(patch.get("memoryToken"), str) and patch["memoryToken"].strip():
@@ -354,6 +403,9 @@ class VcpSettings:
     godot_ssh_host: str = ""
     godot_addon_port: int = 6505
     godot_addon_token: str = ""
+    log_level: str = "verbose"
+    http_retry_count: int = 2
+    http_connect_timeout: float = 5.0
     state_dir: Path | None = None
     config_sources: tuple[str, ...] = field(default_factory=tuple)
 
@@ -379,6 +431,9 @@ class VcpSettings:
             "godot_ssh_host": self.godot_ssh_host,
             "godot_addon_port": self.godot_addon_port,
             "has_godot_addon_token": bool(self.godot_addon_token),
+            "log_level": self.log_level,
+            "http_retry_count": self.http_retry_count,
+            "http_connect_timeout": self.http_connect_timeout,
             "config_sources": list(self.config_sources),
         }
 
@@ -496,6 +551,15 @@ def load_vcp_settings(
         os.environ.get("VCP_GODOT_ADDON_TOKEN", "").strip()
         or str(local_cfg.get("godotAddonToken", "") or "").strip()
     )
+    log_level = _safe_log_level(
+        os.environ.get("VCP_LOG_LEVEL", "").strip() or local_cfg.get("logLevel", "verbose")
+    )
+    http_retry_count = _safe_retry_count(
+        os.environ.get("VCP_HTTP_RETRY_COUNT", "").strip() or local_cfg.get("httpRetryCount", 2)
+    )
+    http_connect_timeout = _safe_connect_timeout(
+        os.environ.get("VCP_HTTP_CONNECT_TIMEOUT", "").strip() or local_cfg.get("httpConnectTimeout", 5.0)
+    )
 
     return VcpSettings(
         vcp_url=vcp_url,
@@ -517,6 +581,9 @@ def load_vcp_settings(
         godot_ssh_host=godot_ssh_host,
         godot_addon_port=godot_addon_port,
         godot_addon_token=godot_addon_token,
+        log_level=log_level,
+        http_retry_count=http_retry_count,
+        http_connect_timeout=http_connect_timeout,
         state_dir=resolved_state,
         config_sources=tuple(sources),
     )
